@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import unittest
-from typing import Any
 from copy import deepcopy
+from typing import Any
+
+from unittest.mock import patch
 
 from context_limits import INNER_CONTEXT_BYTE_LIMIT
 from inner_runtime import bound_context
@@ -83,7 +85,48 @@ def stalled_context(capability_count: int = 11) -> dict[str, Any]:
     }
 
 
+# These fixtures were sized to force trimming under the old 10600-byte inner
+# limit. They exercise the trimming algorithm, so run them at that size; the
+# live constant is asserted separately below.
+ALGORITHM_LIMIT = 10600
+
+# Fixtures written before the 10600 raise were sized against the 16000-byte
+# ceiling (context_limits.py, 2026-10-29 record). The live ceiling moved to
+# 48000 on 2026-11-18, which leaves them far under budget and stops the
+# trimming branch they test; pin the ceiling they were written for.
+TRIM_FIXTURE_LIMIT = 16000
+
+
+def at_algorithm_limit(test):
+    def wrapper(self, *args, **kwargs):
+        with patch("inner_runtime.INNER_CONTEXT_BYTE_LIMIT", ALGORITHM_LIMIT), patch(
+            "replay_quota.INNER_CONTEXT_BYTE_LIMIT", ALGORITHM_LIMIT
+        ):
+            return test(self, *args, **kwargs)
+
+    wrapper.__name__ = test.__name__
+    return wrapper
+
+
+def at_trim_fixture_limit(test):
+    def wrapper(self, *args, **kwargs):
+        with patch("inner_runtime.INNER_CONTEXT_BYTE_LIMIT", TRIM_FIXTURE_LIMIT), patch(
+            "replay_quota.INNER_CONTEXT_BYTE_LIMIT", TRIM_FIXTURE_LIMIT
+        ):
+            return test(self, *args, **kwargs)
+
+    wrapper.__name__ = test.__name__
+    return wrapper
+
+
 class ContextBudgetTests(unittest.TestCase):
+    def test_live_inner_limit(self):
+        # 2026-11-18 owner decision: 16000 -> 48000, because rounds such as the
+        # 28-model catalog did not fit (same record in context_limits.py).
+        # Every trim fixture above pins the ceiling it was sized for.
+        self.assertEqual(INNER_CONTEXT_BYTE_LIMIT, 48000)
+
+    @at_algorithm_limit
     def test_stalled_distribution_fits_without_raising_shared_limit(self):
         original = stalled_context()
         snapshot = deepcopy(original)
@@ -91,8 +134,7 @@ class ContextBudgetTests(unittest.TestCase):
             context = bound_context(original)
         except ValueError as exc:
             self.fail(f"reproduced the stalled daemon context failure: {exc}")
-        self.assertEqual(INNER_CONTEXT_BYTE_LIMIT, 10600)
-        self.assertLessEqual(byte_size(context) + 256, INNER_CONTEXT_BYTE_LIMIT)
+        self.assertLessEqual(byte_size(context) + 256, ALGORITHM_LIMIT)
         self.assertGreater(context["context_omitted"].get("pending_observations", 0), 0)
         self.assertGreater(len(context["pending_observations"]), 0)
         self.assertEqual(original, snapshot, "bounding must only change the request view")
@@ -138,8 +180,9 @@ class ContextBudgetTests(unittest.TestCase):
 
     def test_hidden_capabilities_cannot_trigger_source_free_ask(self):
         import tempfile
-        from pathlib import Path
         from datetime import UTC, datetime
+        from pathlib import Path
+
         from curiosity import Curiosity
         from inner_loop import MindStore
 
@@ -169,9 +212,11 @@ class ContextBudgetTests(unittest.TestCase):
             self.assertEqual(decision["kind"], "associate")
             self.assertEqual(store.entries("belief_score")[-1]["payload"]["decision"], decision)
 
+    @at_algorithm_limit
     def test_subset_relevance_cache_is_read_after_budgeting(self):
         import tempfile
         from pathlib import Path
+
         from curiosity import fingerprint
         from inner_loop import MindStore
         from inner_runtime import InnerLoop
@@ -243,13 +288,15 @@ class ContextBudgetTests(unittest.TestCase):
         }
         self.assertEqual(fingerprint(belief, full), fingerprint(belief, context["capabilities"]))
 
+    @at_algorithm_limit
     def test_step_validates_visible_catalog_but_executes_full_descriptor(self):
         import tempfile
         from pathlib import Path
+        from unittest.mock import patch
+
         from inner_loop import MindStore
         from inner_runtime import InnerLoop
         from test_inner_loop import answer
-        from unittest.mock import patch
 
         with tempfile.TemporaryDirectory(
             prefix="jarvis-context-catalog-", dir=Path.home()
@@ -305,6 +352,7 @@ class ContextBudgetTests(unittest.TestCase):
             self.assertLess(len(observed[0]["capabilities"]), len(catalog))
             self.assertEqual(loop.catalog, catalog)
 
+    @at_algorithm_limit
     def test_doubled_and_growing_catalog_remains_bounded_and_rotates(self):
         for count in (22, 100):
             with self.subTest(capabilities=count):
@@ -352,9 +400,11 @@ class ContextBudgetTests(unittest.TestCase):
             }
             self.assertEqual(event_evidence(event, [entry]), event_evidence(event, [trusted]))
 
+    @at_trim_fixture_limit
     def test_omitted_observations_are_not_settled_and_next_batch_can_see_them(self):
         import tempfile
         from pathlib import Path
+
         from daemon_wiring import ContextMind, settled_ids
         from inner_loop import MindStore
 

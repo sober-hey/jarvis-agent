@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import logging
 import re
 import threading
 from collections.abc import Callable
@@ -11,6 +12,8 @@ from pathlib import Path
 from typing import Any
 
 import file_task_chain as chain
+
+LOG = logging.getLogger(__name__)
 
 Record = dict[str, Any]
 
@@ -149,8 +152,10 @@ class TaskService:
     def run(self, identity: str) -> None:
         try:
             chain.resume_semantic(self.root, identity, generate=self.generate, lookup=self.lookup)
-        except Exception:
-            pass  # Durable chain/launcher state remains authoritative, not a fake success.
+        except Exception as exc:
+            # Keep swallowing: durable chain status is authoritative, not a fake success.
+            # But record the failure so silent worker crashes are observable.
+            LOG.warning("web_task_worker_error error_type=%s identity=%s", type(exc).__name__, identity)
         finally:
             with self.condition:
                 self.active.discard(identity)

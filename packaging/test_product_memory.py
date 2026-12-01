@@ -90,6 +90,7 @@ class SelfEvaluationTests(unittest.TestCase):
         import json
         from datetime import UTC, datetime
 
+
         _module, hook = self.hook()
         before = datetime.now(UTC)
         report = hook()
@@ -120,11 +121,11 @@ class SelfEvaluationTests(unittest.TestCase):
         json.dumps(report, allow_nan=False)
 
     def test_metadata_is_io_free_without_initialized_store_or_credentials(self):
-        from pathlib import Path
-        import sqlite3
-        import socket
-        import subprocess
         import os
+        import socket
+        import sqlite3
+        import subprocess
+        from pathlib import Path
         from unittest.mock import patch
 
         _module, hook = self.hook()

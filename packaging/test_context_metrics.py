@@ -589,18 +589,25 @@ class ContextMetricsTests(unittest.TestCase):
             )["full_round_accepted"]
         )
 
+    # Shape defects: these still void the whole response. The list is kept
+    # explicit (not a wildcard) so nobody can quietly widen a hard bottom line.
+    MALFORMED_THOUGHT_SHAPES = (
+        {"id": []},
+        {"refs": "fake-event"},
+        {"text": ""},
+        {"question": "not-an-object"},
+        {"text": "x" * 3001},
+    )
+
+    # An unknown `kind` is not a shape defect: no downstream consumer can route
+    # or retain such an entry, so it is dropped per item and audited instead of
+    # voiding the round's other grounded thoughts (thought-envelope change).
+    INVALID_THOUGHT_KINDS = ({"kind": []}, {"kind": "unknown"})
+
     def test_malformed_thoughts_are_not_accidentally_accepted(self):
         from context_metrics import classify_outcome
 
-        for mutation in (
-            {"kind": []},
-            {"id": []},
-            {"refs": "fake-event"},
-            {"text": ""},
-            {"question": "not-an-object"},
-            {"kind": "unknown"},
-            {"text": "x" * 3001},
-        ):
+        for mutation in self.MALFORMED_THOUGHT_SHAPES:
             raw = fake_response()
             raw["thoughts"][0].update(mutation)
             with self.subTest(mutation=list(mutation)):
@@ -608,6 +615,43 @@ class ContextMetricsTests(unittest.TestCase):
                 self.assertEqual(report["category"], "schema_violation")
                 self.assertFalse(report["original_schema_compliant"])
                 self.assertFalse(report["tolerant_usable"])
+                self.assertFalse(report["full_round_accepted"])
+
+    def test_invalid_thought_kind_is_dropped_and_audited(self):
+        from context_metrics import classify_outcome
+        from inner_runtime import validate
+
+        control = validate(json.dumps(fake_response()), {"fake-event"}, [], [])
+        for mutation in self.INVALID_THOUGHT_KINDS:
+            raw = fake_response()
+            raw["thoughts"][0].update(mutation)
+            written_kind = mutation["kind"]
+            expected_kind = written_kind if isinstance(written_kind, str) else None
+            with self.subTest(mutation=list(mutation)):
+                report = classify_outcome(json.dumps(raw), context=fake_context())
+                # Nothing survived, so the round is unsupported, not accepted:
+                # a bad kind must never turn into a usable/accepted thought.
+                self.assertEqual(report["category"], "unsupported_evidence")
+                self.assertEqual(report["reason"], "unsupported_evidence")
+                self.assertFalse(report["tolerant_usable"])
+                self.assertFalse(report["full_round_accepted"])
+                self.assertFalse(report["original_schema_compliant"])
+                self.assertEqual(report["retained_item_count"], 0)
+                self.assertEqual(report["dropped_item_count"], 1)
+                # The JSON was never broken; only the thought was unusable.
+                self.assertTrue(report["original_json_compliant"])
+                self.assertTrue(report["tolerant_json_parseable"])
+                parsed = validate(json.dumps(raw), {"fake-event"}, [], [])
+                self.assertEqual(parsed["thoughts"], [])
+                drops = parsed["validation_degradations"]
+                self.assertEqual(len(drops), 1)
+                self.assertEqual(drops[0]["action"], "dropped")
+                self.assertEqual(drops[0]["reason"], "invalid_thought_kind")
+                self.assertEqual(drops[0]["thought_id"], "t1")
+                self.assertEqual(drops[0]["kind"], expected_kind)
+                # Every field the mutation did not touch keeps its written value.
+                for key in set(control) - {"thoughts", "validation_degradations"}:
+                    self.assertEqual(parsed[key], control[key], key)
 
     def test_transport_precedence_and_schema_originals_are_not_overclaimed(self):
         from context_metrics import classify_outcome

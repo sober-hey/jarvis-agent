@@ -19,6 +19,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
 
+import semantic_memory
+
 Fact = dict[str, Any]
 
 
@@ -210,6 +212,14 @@ class MemoryStore:
             return cutoff
 
     def search(self, query: str, limit: int = 8) -> list[Fact]:
+        """Search entry. JARVIS_SEMANTIC_RECALL_MODE=off (default) is exactly
+        lexical_search, with no semantic_memory call or extra I/O."""
+        mode = semantic_memory.recall_mode()
+        if mode == "off":
+            return self.lexical_search(query, limit)
+        return semantic_memory.product_memory_hook(self, query, limit, mode=mode)
+
+    def lexical_search(self, query: str, limit: int = 8) -> list[Fact]:
         query = normalized(query)[:512]
         if not query:
             return []

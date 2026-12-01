@@ -538,7 +538,16 @@ class AffectEngine:
         # Caller supplies a dedicated product root; never discovers host state.
         if not data_root.is_absolute() or ".." in data_root.parts:
             raise ValueError("Absolute dedicated data root required")
-        if any(p.is_symlink() for p in (data_root, *data_root.parents)):
+        # 2026-11-16 自查修正：先规范化再校验，避免把 macOS 系统符号链接
+        # （/var→/private/var）和运维别名当成攻击面。规范化后一律用真实路径。
+        #
+        # 但"根目录本身是软链"必须拒：realpath 之后这个信息就没了（等于绕过检查），
+        # 有人可以用 `alias -> 别处` 把库写到根之外。所以要在规范化**之前**判最终组件；
+        # 祖先链上的系统别名照旧放行（那是 2026-11-16 与本次都认可的口径）。
+        if data_root.is_symlink():
+            raise ValueError("Symlink data roots denied")
+        data_root = Path(os.path.realpath(str(data_root)))
+        if data_root.is_symlink():
             raise ValueError("Symlink data roots denied")
         info = data_root.stat()
         if (

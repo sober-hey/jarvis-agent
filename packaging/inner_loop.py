@@ -5,10 +5,11 @@ from __future__ import annotations
 
 import json
 import os
-import time
 import re
 import sqlite3
 import stat
+import sys
+import time
 import uuid
 from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
@@ -17,8 +18,69 @@ from pathlib import Path
 from typing import Any
 
 import product_home
+import sql_bounded
+import memory_growth
 
 Record = dict[str, Any]
+
+LIVE_SKILL_READ = "skill.read"
+LIVE_DEVICE_AGENT = "device.agent"
+
+# Appended to the think prompt only while both kinds are live; the context
+# fixture has almost no headroom, so the gate below must fail closed.
+DEVICE_K0_INSTRUCTIONS = """需要设备干活时用 k0_requests：
+- kind=skill.read，params 里 name（必填，如 device-agent-dispatch），可选 reference（正文里的引用文件名）。
+- kind=device.agent，params 里 device_id 与 action（status 看设备、run 发任务、job 查结果）；run 再给 instruction 与 workdir；job 再给 job_id。
+派活前先 skill.read device-agent-dispatch，按它的说明做；设备离线或没结果就如实说没做成。"""
+
+
+def k0_live_kinds() -> frozenset[str]:
+    """The operator's K0 LIVE allowlist; empty when the gate cannot be read.
+
+    ``jarvis.k0.tasks.live`` is the source of truth, but packaging/ holds a
+    module named ``jarvis`` (the product CLI) that wins on sys.path, so under
+    pytest the import can resolve to that instead of the package. In that case
+    read the same LIVE file with the same rules rather than guessing: anything
+    unreadable keeps the gate closed.
+    """
+
+    root = os.environ.get("JARVIS_K0_ROOT")
+    if not root:
+        return frozenset()
+    try:
+        from jarvis.k0.tasks.live import live_kinds
+    except Exception:  # noqa: BLE001 - shadowed CLI module, not a package
+        return _read_live_file(Path(root))
+    try:
+        return frozenset(live_kinds(Path(root)))
+    except Exception:  # noqa: BLE001 - a broken gate must never grow the prompt
+        return frozenset()
+
+
+def _read_live_file(root: Path) -> frozenset[str]:
+    """Mirror ``jarvis.k0.tasks.live.live_kinds``: comments and blanks skipped."""
+
+    path = Path(os.environ.get("JARVIS_K0_LIVE_FILE") or (root / "LIVE"))
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return frozenset()
+    return frozenset(line.strip() for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#"))
+
+
+def device_kinds_enabled() -> bool:
+    """True only when LIVE promotes both ``skill.read`` and ``device.agent``."""
+
+    kinds = k0_live_kinds()
+    return LIVE_SKILL_READ in kinds and LIVE_DEVICE_AGENT in kinds
+
+
+def skill_read_hint() -> str:
+    """How the model reads an approved SKILL.md body."""
+
+    if device_kinds_enabled():
+        return "需要时用 k0_requests 的 skill.read 读取正文"
+    return "需要时用 skill_read 工具读取正文"
 
 
 def self_evaluate() -> dict[str, Any]:
@@ -57,12 +119,21 @@ def build_system_prompt(
     persona: str | None = None,
     catalog: Sequence[Mapping[str, Any]] | None = None,
     skill_loader: Any = None,
+    markdown_skills: Sequence[Mapping[str, Any]] | None = None,
+    hosted: str | None = None,
 ) -> str:
     """Build first-person self-knowledge from a fresh capability/loaded-skill snapshot.
 
     Call at each think boundary, not at import time. This only describes current
     abilities; dispatch and permission gates remain unchanged. Passing the loop's
     catalog preserves its actual registered capability set, including map services.
+
+    ``markdown_skills`` (optional): a sequence of mappings with keys ``name`` and
+    ``description`` for approved SKILL.md skills. When provided, their index
+    (name + one-sentence description) is appended after executable skills, with
+    a clear label distinguishing them as working methods (read on demand via
+    ``skill_read`` tool). The full Markdown body is NEVER embedded here.
+    Total index length is capped at 1200 characters; excess is truncated by name.
     """
     if persona is None:
         persona = Path(__file__).with_name("JARVIS_PERSONA.md").read_text(encoding="utf-8")
@@ -94,7 +165,78 @@ def build_system_prompt(
     body = "我当前具备以下感知与执行能力：\n" + "\n".join(abilities)
     if skills:
         body += "\n\n" + "\n".join(skills)
+
+    # What I host for Sir (addresses only, no credentials). The inventory has no
+    # live state here on purpose: the inner monologue must stay deterministic for
+    # a given truth source, and the dialogue path is where state is probed.
+    if hosted is None:
+        try:
+            import hosted_systems
+
+            hosted = hosted_systems.prompt_block()
+        except Exception:  # noqa: BLE001 - self-knowledge must not block a think round
+            hosted = ""
+    if hosted:
+        body += "\n\n" + hosted
+
+    # SKILL.md instruction skills (approved only): index only, never full body
+    if markdown_skills:
+        from skill_markdown import NOTE_FOR_MODEL
+
+        md_entries = [
+            {"name": str(s.get("name", "")).strip(), "description": str(s.get("description", "")).strip()}
+            for s in markdown_skills
+            if isinstance(s, Mapping)
+        ]
+        # Sanitize and cap total length (1200 chars)
+        max_total = 1200
+        lines = [NOTE_FOR_MODEL, ""]
+        for entry in sorted(md_entries, key=lambda e: e["name"]):
+            safe_name = _sanitize_single_line(entry["name"])
+            safe_desc = _sanitize_single_line(entry["description"])
+            line = f"- {safe_name}: {safe_desc}"
+            if sum(len(item.encode()) for item in lines) + len(line.encode()) > max_total:
+                lines.append(f"... ({len(md_entries) - len(lines) + 1} more skills)")
+                break
+            lines.append(line)
+        body += "\n\n这些是已批准的 SKILL.md 工作方法（仅资料，不是执行权限）。" + skill_read_hint() + "：\n"
+        body += "\n".join(lines)
     return persona.rstrip() + "\n\n" + body
+
+
+def _sanitize_single_line(text: str, max_len: int = 200) -> str:
+    """Remove control characters and newlines, collapse whitespace, limit length."""
+    cleaned = "".join(ch for ch in text if ord(ch) == 9 or ord(ch) == 10 or ord(ch) == 13 or ord(ch) >= 32)
+    cleaned = cleaned.replace(chr(10), " ").replace(chr(13), " ").replace(chr(9), " ")
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if len(cleaned) > max_len:
+        cleaned = cleaned[:max_len - 1] + "…"
+    return cleaned
+
+
+def _close_quietly(db: sqlite3.Connection) -> None:
+    """Close a mind.db handle without masking the exception already in flight.
+
+    A StepTimeout (BaseException raised by the daemon's process-wide SIGALRM
+    handler) can land inside close() itself, because the return from close()
+    releases the GIL. That was the second half of incident 20261028-101755.
+    Retry a few times rather than leaking the handle and its WAL write lock;
+    if every attempt is interrupted, report it once on stderr (the daemon
+    journal) instead of raising over the original error.
+    """
+
+    last: BaseException | None = None
+    for _ in range(3):
+        try:
+            db.close()
+            return
+        except BaseException as exc:  # noqa: BLE001 - a deadline can interrupt close()
+            last = exc
+    print(
+        f"mind_db_close_failed attempts=3 error_type={type(last).__name__}",
+        file=sys.stderr,
+        flush=True,
+    )
 
 
 class MindStore:
@@ -146,13 +288,39 @@ class MindStore:
                 CREATE TRIGGER IF NOT EXISTS belief_no_delete BEFORE DELETE ON belief_versions
                     BEGIN SELECT RAISE(ABORT,'append only'); END;
             """)
+            # Retention authorization is connection-local and always defaults closed.
+            # The trigger passes OLD.id into the authorizer, so an authorized
+            # maintenance context can delete only the current retention_batch.
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("DROP TRIGGER IF EXISTS no_delete")
+            db.execute("CREATE TRIGGER no_delete BEFORE DELETE ON entries "
+                       "WHEN retention_authorized(OLD.id) != 1 "
+                       "BEGIN SELECT RAISE(ABORT,'append only'); END")
             db.execute("CREATE INDEX IF NOT EXISTS entries_category_seq ON entries(category,seq)")
+            # Retention authorization is connection-local and always defaults closed.
+            # The trigger passes OLD.id into the authorizer, so an authorized
+            # maintenance context (``retention_authorized``) can delete only the
+            # current retention batch; every other connection keeps append-only.
+            db.execute("DROP TRIGGER IF EXISTS no_delete")
+            db.execute("CREATE TRIGGER no_delete BEFORE DELETE ON entries "
+                       "WHEN retention_authorized(OLD.id) != 1 "
+                       "BEGIN SELECT RAISE(ABORT,'append only'); END")
             # Non-unique: historical duplicate acknowledgements stay append-only.
             # The full pair makes durable EXISTS checks independent of backlog size.
             db.execute(
                 "CREATE INDEX IF NOT EXISTS entries_origin_belief_v1 "
                 "ON entries(category,json_extract(payload,'$.origin_id'),"
                 "json_extract(payload,'$.belief_id'))"
+            )
+            # 思考计数（inner_runtime.thought_count）原先只靠 entries_category_seq
+            # 定位 model_call，再逐行解析大 payload：1GB 的 mind.db 实测 10.7s，
+            # 撞上 JARVIS_SQL_TIME_LIMIT_MS 就整段 think 阶段 OperationalError:
+            # interrupted。索引表达式必须与 thought_count 的谓词逐字一致，查询
+            # 计划才会用它（实测 10.7s -> 0.001s）。
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS entries_thought_v1 "
+                "ON entries(category, COALESCE(json_extract(payload,'$.phase'), "
+                "CASE WHEN json_type(payload,'$.phase') IS NULL THEN 'thought' END))"
             )
             for field in (
                 "round",
@@ -171,42 +339,122 @@ class MindStore:
                     f"CREATE INDEX IF NOT EXISTS entries_{name} "
                     f"ON entries(category,json_extract(payload,'$.{field}'),seq)"
                 )
+            # 思考前的感知查询（daemon_wiring.sense_rows 等）按 seq 倒序找“带
+            # daemon_event_id 的事件”，并且要用 NOT SETTLED 过滤。上面的
+            # entries_category_seq 只能按 category 定位，会把 10 万条内部轮次
+            # 事件一并扫进来（实测 0.48s/次）。这个部分索引只收感知行，配
+            # 查询里的 INDEXED BY 使用：477ms -> 28ms（DB-MAINT-001）。
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS entries_sense_seq_v1 ON entries(seq) "
+                "WHERE category='event' "
+                "AND json_extract(payload,'$.data.daemon_event_id') IS NOT NULL"
+            )
+            # 同一个查询的读取面：v1 只存 seq，NOT IN 反连接要用 id、CASE 要用
+            # 两个 JSON 表达式，全得回表；待结算的感知行恰恰是最老的几十条，
+            # ORDER BY seq DESC 要扫近 10 万条索引并逐条随机回表读 2KB payload，
+            # 冷缓存下把 20s 预算走穿。v2 把这三个值一并放进同名同形谓词的部分
+            # 索引，过滤只走索引，只有最终 LIMIT 的几十行才回表(DBM-003)。
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS entries_sense_row_v1 "
+                "ON entries(seq, id, json_type(payload,'$.data.daemon_event_id'), "
+                "json_extract(payload,'$.data.daemon_event_id')) "
+                "WHERE category='event' "
+                "AND json_extract(payload,'$.data.daemon_event_id') IS NOT NULL"
+            )
 
     # 任何一条写错的查询都不该把 CPU 烧几分钟（Datasette 的做法：给连接装
     # 指令预算，超时中断并留下 OperationalError: interrupted）。
     SQL_TIME_LIMIT_MS = int(os.environ.get("JARVIS_SQL_TIME_LIMIT_MS", "8000"))
 
+    #: 有界读重试/最终失败的记账出口。Wiring 装配时设成 self.log（写 daemon.db 的
+    #: log 表）；测试或无宿主时留 None，sql_bounded 会退化成一行 stderr（journald）。
+    recorder: Callable[..., None] | None = None
+
+    def read(
+        self,
+        db: sqlite3.Connection,
+        sql: str,
+        params: Sequence[object] = (),
+        *,
+        point: str,
+        attempts: int | None = None,
+        limit_ms: int | None = None,
+        fetch: str = "all",
+    ) -> Any:
+        """在已打开的连接上做一次有界、可重试的幂等读。
+
+        只接受 SELECT/WITH/PRAGMA/EXPLAIN/VALUES（写路径会被
+        sql_bounded.ReadNotIdempotent 拒绝）。``interrupted`` 重试前重新装预算，
+        否则旧的 progress handler 会立刻再次中断；``database is locked`` 走退避。
+        """
+        return sql_bounded.bounded_read(
+            db,
+            sql,
+            params,
+            point=point,
+            attempts=sql_bounded.READ_ATTEMPTS if attempts is None else attempts,
+            rearm=lambda: sql_bounded.arm_sql_budget(
+                db, self.SQL_TIME_LIMIT_MS if limit_ms is None else limit_ms
+            ),
+            record=self.recorder,
+            fetch=fetch,
+        )
+
+    @contextmanager
+    def retention_authorized(self, db: sqlite3.Connection, ids=()):
+        """Authorize deletion only for IDs in this locked maintenance batch."""
+        if not db.in_transaction:
+            raise RuntimeError("Retention requires an active transaction")
+        allowed = frozenset(str(value) for value in ids)
+        db.create_function("retention_authorized", 1, lambda value: int(str(value) in allowed))
+        try:
+            yield
+        finally:
+            db.create_function("retention_authorized", 1, lambda value: 0)
+
     @contextmanager
     def connection(self, *, time_limit_ms: int | None = -1) -> Generator[sqlite3.Connection]:
         db = sqlite3.connect(self.path, timeout=30)
-        db.row_factory = sqlite3.Row
-        # One daemon, many threads (think, poll, distillation, health, evolution,
-        # socket). The legacy rollback journal serialises every reader against
-        # every writer, so concurrent access timed out with "database is locked".
-        # WAL keeps readers running during a write; busy_timeout absorbs the
-        # remaining writer-vs-writer contention instead of failing a stage.
-        db.execute("PRAGMA busy_timeout=30000")
-        db.execute("PRAGMA journal_mode=WAL")
-        db.execute("PRAGMA synchronous=NORMAL")
-        db.execute("PRAGMA cache_size=-65536")   # 64 MiB 页缓存，单机嵌入式很便宜
-        db.execute("PRAGMA temp_store=MEMORY")
-        db.execute("PRAGMA foreign_keys=ON")
-        limit = self.SQL_TIME_LIMIT_MS if time_limit_ms == -1 else time_limit_ms
-        if limit and limit > 0:
-            deadline = time.monotonic() + limit / 1000.0
-            db.set_progress_handler(lambda: 1 if time.monotonic() > deadline else 0, 2000)
-        for suffix in ("-wal", "-shm"):
-            sidecar = Path(str(self.path) + suffix)
-            if sidecar.exists():
-                try:
-                    sidecar.chmod(0o600)
-                except OSError:
-                    pass
+        # Every setup step below can be interrupted: the daemon arms a
+        # process-wide SIGALRM per stage, and its handler raises StepTimeout
+        # (a BaseException). Incident 20261028-101755 shows both failure modes
+        # -- StepTimeout at "PRAGMA journal_mode=WAL" (previously outside the
+        # try) and at "db.close()" -- each leaving the handle open. A leaked
+        # handle keeps its WAL write lock, so the next PRAGMA journal_mode=WAL
+        # on a fresh connection blocks, and the daemon fails again: six
+        # consecutive launcher_unknown. Setup therefore runs inside the same
+        # try/finally as the body, and close() is retried.
         try:
+            # Always register the authorizer closed: the append-only trigger calls it,
+            # so a connection without it cannot delete at all (and would raise
+            # "no such function" instead of failing closed cleanly).
+            db.create_function("retention_authorized", 1, lambda value: 0)
+            db.row_factory = sqlite3.Row
+            # One daemon, many threads (think, poll, distillation, health, evolution,
+            # socket). The legacy rollback journal serialises every reader against
+            # every writer, so concurrent access timed out with "database is locked".
+            # WAL keeps readers running during a write; busy_timeout absorbs the
+            # remaining writer-vs-writer contention instead of failing a stage.
+            db.execute("PRAGMA busy_timeout=30000")
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("PRAGMA synchronous=NORMAL")
+            db.execute("PRAGMA cache_size=-65536")   # 64 MiB 页缓存，单机嵌入式很便宜
+            db.execute("PRAGMA temp_store=MEMORY")
+            db.execute("PRAGMA foreign_keys=ON")
+            limit = self.SQL_TIME_LIMIT_MS if time_limit_ms == -1 else time_limit_ms
+            if limit and limit > 0:
+                sql_bounded.arm_sql_budget(db, limit)
+            for suffix in ("-wal", "-shm"):
+                sidecar = Path(str(self.path) + suffix)
+                if sidecar.exists():
+                    try:
+                        sidecar.chmod(0o600)
+                    except OSError:
+                        pass
             with db:
                 yield db
         finally:
-            db.close()
+            _close_quietly(db)
 
     def append(
         self, category: str, payload: Record, *, source: str, refs: list[str] | None = None
@@ -225,6 +473,11 @@ class MindStore:
             "refs": refs or [],
         }
         with self.connection() as db:
+            if category == "context_scan" and memory_growth.enabled():
+                db.execute("BEGIN IMMEDIATE")
+                previous = memory_growth.previous_scan(db, payload, source, row["refs"])
+                if previous is not None:
+                    return previous
             db.execute(
                 "INSERT INTO entries(id,category,created_at,source,payload,refs) "
                 "VALUES(?,?,?,?,?,?)",
@@ -246,12 +499,14 @@ class MindStore:
 
     def beliefs(self) -> list[Record]:
         with self.connection() as db:
-            rows = db.execute(
+            rows = self.read(
+                db,
                 "SELECT b.* FROM belief_versions b "
                 "JOIN (SELECT belief_id, MAX(seq) AS seq FROM belief_versions "
                 "GROUP BY belief_id) latest "
-                "ON latest.seq=b.seq ORDER BY b.seq"
-            ).fetchall()
+                "ON latest.seq=b.seq ORDER BY b.seq",
+                point="beliefs",
+            )
             beliefs = [{**dict(row), "refs": json.loads(row["refs"])} for row in rows]
 
         # Gaps live in the same append-only ledger without rebuilding old SQLite
@@ -259,13 +514,15 @@ class MindStore:
         with self.connection() as db:
             gaps = [
                 json.loads(r[0])
-                for r in db.execute(
+                for r in self.read(
+                    db,
                     "SELECT g.payload FROM entries g WHERE g.category='knowledge_gap' "
                     "AND NOT EXISTS("
                     "SELECT 1 FROM entries r WHERE r.category='gap_retired' AND "
                     "json_extract(r.payload,'$.belief_id')=json_extract(g.payload,'$.belief_id')) "
                     "AND NOT EXISTS(SELECT 1 FROM belief_versions b WHERE "
-                    "b.belief_id=json_extract(g.payload,'$.belief_id')) ORDER BY g.seq"
+                    "b.belief_id=json_extract(g.payload,'$.belief_id')) ORDER BY g.seq",
+                    point="belief_gaps",
                 )
             ]
         return beliefs + gaps
@@ -339,7 +596,7 @@ class MindStore:
                     "payload": json.loads(row["payload"]),
                     "refs": json.loads(row["refs"]),
                 }
-                for row in reversed(db.execute(sql, args).fetchall())
+                for row in reversed(self.read(db, sql, args, point="entries"))
             ]
 
     @staticmethod
@@ -363,14 +620,16 @@ class MindStore:
         clause, args = self._where(category, where)
         with self.connection() as db:
             return int(
-                db.execute(f"SELECT count(*) FROM entries WHERE {clause}", args).fetchone()[0]
+                self.read(db, f"SELECT count(*) FROM entries WHERE {clause}", args,
+                          point="count", fetch="one")[0]
             )
 
     def exists(self, category: str, *, where: Record | None = None) -> bool:
         clause, args = self._where(category, where)
         with self.connection() as db:
             return (
-                db.execute(f"SELECT 1 FROM entries WHERE {clause} LIMIT 1", args).fetchone()
+                self.read(db, f"SELECT 1 FROM entries WHERE {clause} LIMIT 1", args,
+                          point="exists", fetch="one")
                 is not None
             )
 
@@ -380,8 +639,9 @@ class MindStore:
         with self.connection() as db:
             return {
                 r[0]
-                for r in db.execute(
-                    f"SELECT DISTINCT {expression} FROM entries WHERE {clause}", args
+                for r in self.read(
+                    db, f"SELECT DISTINCT {expression} FROM entries WHERE {clause}", args,
+                    point="distinct",
                 )
             }
 
@@ -396,24 +656,26 @@ class MindStore:
             raise ValueError("Nonnegative finite limit required")
         clause, args = self._where(category, where)
         with self.connection() as db:
-            rows = db.execute(
+            rows = self.read(
+                db,
                 f"SELECT * FROM entries WHERE {clause} AND seq>? ORDER BY seq DESC LIMIT ?",
                 [*args, after_seq, limit],
-            ).fetchall()
+                point="recent",
+            )
             return [self._decode(row) for row in reversed(rows)]
 
     def get(self, entry_id: str) -> Record | None:
         with self.connection() as db:
-            row = db.execute("SELECT * FROM entries WHERE id=?", (entry_id,)).fetchone()
+            row = self.read(db, "SELECT * FROM entries WHERE id=?", (entry_id,),
+                            point="get", fetch="one")
             return self._decode(row) if row else None
 
     def latest_seq(self, category: str | None = None) -> int:
         clause, args = self._where(category, None)
         with self.connection() as db:
             return int(
-                db.execute(
-                    f"SELECT COALESCE(MAX(seq),0) FROM entries WHERE {clause}", args
-                ).fetchone()[0]
+                self.read(db, f"SELECT COALESCE(MAX(seq),0) FROM entries WHERE {clause}",
+                          args, point="latest_seq", fetch="one")[0]
             )
 
     def iter_entries(
@@ -431,11 +693,13 @@ class MindStore:
         clause, args = self._where(category, where)
         while after_seq < upper:
             with self.connection() as db:
-                rows = db.execute(
+                rows = self.read(
+                    db,
                     f"SELECT * FROM entries WHERE {clause} "
                     "AND seq>? AND seq<=? ORDER BY seq LIMIT ?",
                     [*args, after_seq, upper, batch_size],
-                ).fetchall()
+                    point="iter_entries",
+                )
             if not rows:
                 break
             for row in rows:

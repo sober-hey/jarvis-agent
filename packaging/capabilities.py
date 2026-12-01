@@ -8,7 +8,7 @@ import sqlite3
 import tempfile
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
 
@@ -16,6 +16,7 @@ import amap
 from device_controller import DeviceCapability
 from senses.api import default_adapters, default_data_root, poll_all
 from senses.base import Adapter, AdapterStatus, parse_time
+from senses.digest import _points_from_batch
 from senses.location import administrative_name
 
 # Trusted metadata is private; returned dictionaries may be mutated by callers.
@@ -321,6 +322,98 @@ def _base_summary(source: str, status: str) -> dict[str, Any]:
     }
 
 
+# Locally pre-digested senses (senses/digest.py). Their payloads are already
+# aggregated/redacted on the producer side; this allowlist still names every
+# field that may reach the mind ledger and bounds list/text sizes. Raw
+# coordinates (stay lat/lon) are never copied. Without this table every digest
+# event became {"source": "unknown", "status": "unavailable"}: the mind never
+# saw a single digest, and the undeliverable rows stayed "pending" forever,
+# holding the scheduler at its 15 s active cadence (2026-10-29 audit).
+_DIGEST_FIELDS: dict[str, dict[str, tuple[str, ...]]] = {
+    "digest:mac": {"mac_digest": ("start", "end", "active_seconds", "afk_seconds")},
+    "digest:location": {
+        "place_stay": ("start", "end", "place_id"),
+        "trip": (
+            "start",
+            "end",
+            "from_place_id",
+            "to_place_id",
+            "duration_seconds",
+            "distance_meters",
+            "mode",
+        ),
+    },
+    "digest:health": {
+        "health_hourly": ("hour", "steps", "heart_rate", "resting_heart_rate"),
+        "health_daily": ("day", "steps", "resting_heart_rate", "sleep"),
+        "health_anomaly": (
+            "day",
+            "metrics",
+            "resting_heart_rate",
+            "baseline_mean",
+            "baseline_stddev",
+        ),
+    },
+    "digest:day": {
+        "day_digest": ("day", "text", "location_stays", "trips", "mac_hours", "health_anomalies"),
+        # senses-waste: finalized days are no longer emitted as content; the
+        # queue carries one index of which dates the reports cover.
+        "day_report_index": ("count", "days", "new", "report_dir"),
+    },
+}
+_DIGEST_LIST_LIMIT = 5
+# Plausible period-end / clock drift. Day and health digests are stamped at the
+# END of the period they cover (health_daily = day T23:59:59Z, day_digest = day
+# 23:55 local), so a stamp up to a day ahead is expected; 48h leaves room for a
+# local/UTC mix-up around a day boundary plus ordinary drift. Anything further
+# ahead is a producer fault and is refused, not relabelled as "now".
+_MAX_CLOCK_SKEW = timedelta(hours=48)
+_DIGEST_TEXT_BYTES = 1500
+
+
+def _digest_value(value: Any) -> Any:
+    if isinstance(value, str):
+        return value.encode("utf-8")[:_DIGEST_TEXT_BYTES].decode("utf-8", "ignore")
+    if isinstance(value, (bool, int, float)) or value is None:
+        return value
+    if isinstance(value, Mapping):
+        return {
+            str(k): v
+            for k, v in list(value.items())[:8]
+            if isinstance(v, (bool, int, float, str)) or v is None
+        }
+    if isinstance(value, (list, tuple)):
+        return [_digest_value(item) for item in list(value)[:_DIGEST_LIST_LIMIT]]
+    return None
+
+
+def _summarize_digest(
+    summary: dict[str, Any], source: str, kind: str, payload: Mapping[str, Any]
+) -> dict[str, Any]:
+    summary["source"] = source
+    summary["precision"] = "digest"
+    fields = _DIGEST_FIELDS[source].get(kind)
+    if fields is None:
+        summary["kind"] = "unknown"
+        summary["status"] = "unavailable"
+        return summary
+    summary["kind"] = kind
+    summary["digest"] = {key: _digest_value(payload[key]) for key in fields if key in payload}
+    if kind == "mac_digest":
+        apps = payload.get("apps") if isinstance(payload.get("apps"), list) else []
+        summary["digest"]["top_apps"] = [
+            {"app": str(row.get("app", ""))[:80], "seconds": row.get("seconds")}
+            for row in apps[:_DIGEST_LIST_LIMIT]
+            if isinstance(row, Mapping)
+        ]
+        for key in ("categories", "web_domains"):
+            rows = payload.get(key) if isinstance(payload.get(key), list) else []
+            summary["digest"][key] = [_digest_value(row) for row in rows[:_DIGEST_LIST_LIMIT]]
+        voice = payload.get("voice") if isinstance(payload.get("voice"), Mapping) else {}
+        summary["digest"]["voice"] = {k: voice.get(k) for k in ("clips", "seconds") if k in voice}
+    return summary
+
+
 def summarize_event(
     source: str, kind: str, payload: Mapping[str, Any], observed_at: str | datetime
 ) -> dict[str, Any]:
@@ -332,10 +425,45 @@ def summarize_event(
         return summary
     try:
         stamp = observed_at.isoformat() if isinstance(observed_at, datetime) else observed_at
-        summary["sampled_at"] = parse_time(stamp).isoformat()
+        sampled = parse_time(stamp)
     except (ValueError, TypeError, OverflowError):
         summary["status"] = "unavailable"
         return summary
+    # A stamp later than the moment we summarize it cannot describe a real past
+    # observation: it is either a period-END stamp (day/health digests carry
+    # e.g. 23:59:59 for the day they cover) or a producer whose clock runs ahead
+    # of ours. Evidence validation rejects future times, and a rejected round
+    # never acknowledges its pending row, so ONE such stamp kept re-poisoning
+    # every round (事故 20261029-230053: 6 consecutive "Invalid evidence time").
+    # Clamping is therefore the repair for plausible period-end skew, and the
+    # producer's own value stays in the ledger as sampled_at_reported so a
+    # skewed clock remains auditable instead of disappearing.
+    now = datetime.now(UTC)
+    if sampled > now:
+        summary["sampled_at_reported"] = sampled.isoformat()
+        if sampled - now > _MAX_CLOCK_SKEW:
+            # Beyond a plausible period end / clock drift this is not an
+            # observation we can honour: refuse it rather than relabel it as
+            # "now", which would let garbage pass every evidence check.
+            #
+            # sampled_at is still filled in, but only as an informational field
+            # (sampled_at_informational): usability is decided by
+            # status/reason alone — every consumer that turns a summary into
+            # evidence (`curiosity.event_evidence`, health_scheduler) requires
+            # status=="available". Callers that only read the stamp (including
+            # the long-standing "future stamps come back comparable" contract)
+            # still get a string, so a refusal is never a None/TypeError
+            # surface.
+            summary["status"] = "unavailable"
+            summary["reason"] = "clock_skew_exceeds_bound"
+            summary["sampled_at_informational"] = True
+            summary["sampled_at"] = now.isoformat()
+            return summary
+        summary["clock_skew_clamped"] = True
+        sampled = now
+    summary["sampled_at"] = sampled.isoformat()
+    if source in _DIGEST_FIELDS:
+        return _summarize_digest(summary, source, kind, payload)
     allowed_kinds = {
         "overland": {"location"},
         "health": {
@@ -409,6 +537,45 @@ def _execute_real(capability: dict[str, Any], adapters: Sequence[Adapter] | None
         return {**_base_summary(source, "unavailable"), "precision": capability["precision"]}
 
 
+_TRACK_TAIL_BYTES = 256 * 1024
+
+
+def _latest_track_point(tracks: Path) -> tuple[float, float, str] | None:
+    """tracks 里最新的一个轨迹点（Overland 与 v2 都认）。
+
+    shortcut: 只从文件名最大的 .jsonl 往回找、每个文件只读末尾 256 KiB——轨迹
+    文件按天命名、按时间追加，最新点必在最后一个文件末尾；真出现跨文件乱序时
+    取到的是「文件最新那天的最新点」，不是全局最新。
+    """
+    if not tracks.is_dir():
+        return None
+    for path in sorted(tracks.glob("*.jsonl"), reverse=True):
+        try:
+            with path.open("rb") as stream:
+                size = stream.seek(0, os.SEEK_END)
+                stream.seek(max(0, size - _TRACK_TAIL_BYTES))
+                raw = stream.read()
+        except OSError:
+            continue
+        lines = raw.decode("utf-8", errors="replace").splitlines()
+        if size > _TRACK_TAIL_BYTES:
+            lines = lines[1:]  # 第一行可能被从中间截断
+        for line in reversed(lines):
+            try:
+                batch = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            points = _points_from_batch(batch)
+            if not points:
+                continue
+            latest = max(points, key=lambda p: p["observed_at"])
+            latitude, longitude = float(latest["lat"]), float(latest["lon"])
+            if not -90 <= latitude <= 90 or not -180 <= longitude <= 180:
+                continue
+            return latitude, longitude, latest["observed_at"].isoformat()
+    return None
+
+
 def _latest_location(
     adapters: Sequence[Adapter] | None,
 ) -> tuple[float, float, str] | None:
@@ -416,7 +583,12 @@ def _latest_location(
     selected = list(default_adapters() if adapters is None else adapters)
     adapter = next((adapter for adapter in selected if adapter.source == "overland"), None)
     if adapter is None:
-        return None
+        # 2026-11-23 起手机走 JARVIS v2 轨迹直接写 tracks/，默认适配器里没有
+        # overland 那一层：退到 digest:location 这条路，直接读 tracks 的最后一个点。
+        digest_adapter = next(
+            (candidate for candidate in selected if candidate.source == "digest:location"), None
+        )
+        return _latest_track_point(digest_adapter.path) if digest_adapter is not None else None
     try:
         if not adapter.path.exists() or not os.access(adapter.path, os.R_OK):
             adapter.unavailable()
@@ -453,6 +625,7 @@ def _execute_amap(
     adapters: Sequence[Adapter] | None,
     client: amap.AmapClient | None,
     overrides: Mapping[str, Any] | None,
+    approved: bool = False,
 ) -> dict[str, Any]:
     result: dict[str, Any] = {
         "sampled_at": None,
@@ -463,6 +636,18 @@ def _execute_amap(
         "provider": "amap",
         "coordinate_system": "gcj02",
     }
+    # Explicit-approval boundary. Every Amap descriptor is security_sensitive:
+    # the coordinates, the search keywords and the Web service key leave the
+    # machine, and each call costs money. The persona text promises "在获准后"
+    # (only after approval), so a live query is refused unless the caller hands
+    # in a literal True -- a truthy string or int is NOT approval. Before that
+    # approval exists we read nothing (no key, no location) and touch no
+    # network: status is reported as approval_required rather than unavailable
+    # so the mind loop does not mistake the gate for a dead capability.
+    if capability.get("security_sensitive") is True and approved is not True:
+        result["status"] = "approval_required"
+        result["error"] = "approval_required"
+        return result
     selected = client or amap.AmapClient.from_environment()
     if selected is None:
         result["error"] = "not_configured"
@@ -597,6 +782,7 @@ def invoke(
     conversation_id: str | None = None,
     adapters: Sequence[Adapter] | None = None,
     amap_client: amap.AmapClient | None = None,
+    amap_approved: bool = False,
 ) -> dict[str, Any]:
     """Dispatch a named call without letting dynamic arguments alter trusted metadata."""
     name = call.get("name")
@@ -625,7 +811,11 @@ def invoke(
         )
     if entry["implementation"] == "amap_http":
         return execute(
-            deepcopy(entry), adapters=adapters, amap_client=amap_client, amap_arguments=arguments
+            deepcopy(entry),
+            adapters=adapters,
+            amap_client=amap_client,
+            amap_arguments=cast("Mapping[str, Any]", arguments),
+            amap_approved=amap_approved,
         )
     if arguments != entry["call"]["arguments"]:
         raise ValueError("Unexpected capability arguments")
@@ -638,6 +828,7 @@ def execute(
     adapters: Sequence[Adapter] | None = None,
     amap_client: amap.AmapClient | None = None,
     amap_arguments: Mapping[str, Any] | None = None,
+    amap_approved: bool = False,
     arguments: Mapping[str, Any] | None = None,
     data_root: Path | None = None,
     conversation_id: str | None = None,
@@ -659,7 +850,7 @@ def execute(
     if capability["implementation"] == "senses_read_only":
         return _execute_real(capability, adapters)
     if capability["implementation"] == "amap_http":
-        return _execute_amap(capability, adapters, amap_client, amap_arguments)
+        return _execute_amap(capability, adapters, amap_client, amap_arguments, amap_approved)
     name = capability["call"]["name"]
     if name == "local_city_sample":
         return {

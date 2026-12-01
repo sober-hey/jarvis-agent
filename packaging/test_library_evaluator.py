@@ -1,11 +1,17 @@
 import importlib
 import json
-from pathlib import Path
+import os
 import tempfile
 import unittest
+from datetime import UTC
+from pathlib import Path
 from unittest.mock import patch
 
-ARTIFACTS = Path("/Volumes/扩展硬盘/hermes/.hermes/cache/scratch/wave2-cognition/research-tests")
+ARTIFACTS = (
+    Path(os.environ.get("TMPDIR") or tempfile.gettempdir())
+    / "jarvis-test-wave2-cognition"
+    / "research-tests"
+)
 ARTIFACTS.mkdir(parents=True, exist_ok=True)
 
 
@@ -24,9 +30,9 @@ class LibraryTests(unittest.TestCase):
     def test_eco_real_observations_and_tunable_thresholds(self):
         m = self.module()
         self.assertTrue(hasattr(m.LibraryEvaluator, "eco_score"), "ecosystem layer is missing")
-        from datetime import datetime, timezone
+        from datetime import datetime
 
-        now = datetime(2026, 10, 18, tzinfo=timezone.utc).timestamp()
+        now = datetime(2026, 10, 18, tzinfo=UTC).timestamp()
         calls = []
 
         def http(url, headers, timeout):
@@ -171,7 +177,7 @@ class LibraryTests(unittest.TestCase):
         for status in (401, 403, 404, 500):
             calls = []
 
-            def http(*args):
+            def http(*args, calls=calls, status=status):
                 calls.append(args)
                 return status, {}, None
 
@@ -256,7 +262,6 @@ class LibraryTests(unittest.TestCase):
         m = self.module()
         self.assertTrue(hasattr(m.LibraryEvaluator, "content_score"), "content model layer missing")
         from types import SimpleNamespace
-        from unittest.mock import Mock
 
         route = {"model": "configured-model"}
         with (
@@ -313,7 +318,7 @@ class LibraryTests(unittest.TestCase):
             ),
         ]:
             ev = m.LibraryEvaluator(
-                self.root, model=lambda prompt: {"text": text}, search=lambda *a, **k: []
+                self.root, model=lambda prompt, text=text: {"text": text}, search=lambda *a, **k: []
             )
             with self.subTest(text=text), self.assertRaises(m.ContentReviewError):
                 ev.content_score("https://github.com/a/b", "README")
@@ -485,9 +490,9 @@ class SelfEvaluationTests(unittest.TestCase):
         return module.LibraryEvaluator.__new__(module.LibraryEvaluator).self_evaluate()
 
     def test_metadata_schema_identity_and_utc_timestamp(self):
-        from datetime import datetime, timezone
+        from datetime import datetime
 
-        before = datetime.now(timezone.utc)
+        before = datetime.now(UTC)
         report = self.evaluate()
         self.assertEqual(
             set(report),
@@ -513,14 +518,13 @@ class SelfEvaluationTests(unittest.TestCase):
         self.assertIsNotNone(stamp.tzinfo)
         self.assertEqual(stamp.utcoffset().total_seconds(), 0)
         self.assertLessEqual(before, stamp)
-        self.assertLessEqual(stamp, datetime.now(timezone.utc))
+        self.assertLessEqual(stamp, datetime.now(UTC))
 
     def test_metadata_never_reads_credentials_database_or_network(self):
-        from unittest.mock import patch
-
         # Import first, then deny file, database and network boundaries. The
         # instance has no attributes, so even reading data_root would fail.
         import importlib
+        from unittest.mock import patch
 
         importlib.import_module("library_evaluator")
         with (

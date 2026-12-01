@@ -6,6 +6,7 @@ import atexit
 import os
 import shutil
 import tempfile
+from datetime import UTC
 from pathlib import Path
 
 
@@ -28,9 +29,24 @@ def evidence_directory(name: str) -> Path:
     return folder
 
 
+def private_scratch_base() -> Path:
+    """A disposable, user-owned, non-shared directory for fixture roots.
+
+    ``product_home`` validation refuses roots whose nearest existing parent is
+    writable by group/other (``/tmp`` is 1777) or owned by another user, and
+    several tests additionally assert mode 0700. ``mkdtemp`` under the host
+    temp directory gives all three on Linux and macOS, so fixtures stop
+    hard-coding ``/Users/<name>``, ``/private/tmp`` or ``/Volumes/...`` roots
+    that only exist on the authoring machine.
+    """
+    base = Path(tempfile.mkdtemp(prefix="jarvis-test-private-"))
+    atexit.register(shutil.rmtree, base, ignore_errors=True)
+    return base
+
+
 def self_evaluate() -> dict[str, object]:
     """Describe source capabilities and gaps without accessing private state."""
-    from datetime import datetime, timezone
+    from datetime import datetime
 
     return {
         "module": "evidence_support",
@@ -56,5 +72,5 @@ def self_evaluate() -> dict[str, object]:
             "separately from runtime imports, instead of inventing product "
             "knowledge graph or mind writes.",
         ],
-        "last_evaluated_at": datetime.now(timezone.utc).isoformat(),
+        "last_evaluated_at": datetime.now(UTC).isoformat(),
     }

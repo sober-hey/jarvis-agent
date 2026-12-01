@@ -197,14 +197,21 @@ class RecoveryManager:
                     (task_id, task["active_plan_id"]),
                 ).fetchall()
                 for state, operation_id, intent_state in rows:
-                    if state not in {"PENDING", "CLAIMED", "PREPARING", "RETRY_WAIT", "COMPLETED"}:
+                    if state not in {
+                        "PENDING",
+                        "CLAIMED",
+                        "PREPARING",
+                        "RETRY_WAIT",
+                        "VERIFYING",
+                        "COMPLETED",
+                    }:
                         return None
                     if operation_id is None:
                         if state not in {"PENDING", "CLAIMED"}:
                             return None
                         continue
                     intent = ledger.get_intent(operation_id)
-                    if state == "COMPLETED":
+                    if state in {"VERIFYING", "COMPLETED"}:
                         if intent_state != "VERIFIED":
                             return None
                         observed = ledger._observe(intent, self.reconciler.root)  # pyright: ignore[reportPrivateUsage]

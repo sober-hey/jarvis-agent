@@ -1,0 +1,7 @@
+name: jarvis-guard-readonly
+version: 1.0.0
+description: JARVIS 只读步骤守门：经 Hermes 官方 pre_tool_call 钩子否决写类工具（write_file、patch 等）。读文件用 Hermes 原装 read_file/search_files；读边界由系统沙箱管。
+author: JARVIS
+kind: standalone
+provides_hooks:
+  - pre_tool_call

@@ -9,14 +9,17 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
+import pytest
 from daemon_wiring import FixtureModel, StableModel, Wiring
+from evidence_support import private_scratch_base
 
 
 class UnknownGateTests(unittest.TestCase):
     def setUp(self) -> None:
-        # Ignore caller TMPDIR: host scratch and macOS aliases fail the product guard.
+        # Private 0700 parent owned by the current user (macOS /private/tmp
+        # alias is not writable / does not exist on Linux).
         self.tmp = tempfile.TemporaryDirectory(
-            prefix="jarvis-fix-tests-unknown-", dir="/private/tmp"
+            prefix="jarvis-fix-tests-unknown-", dir=private_scratch_base()
         )
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name) / "data"
@@ -231,6 +234,10 @@ class UnknownGateTests(unittest.TestCase):
         self.wiring.reconcile_model_calls()
         self.assertEqual(self.wiring.budget_status()["failure_wait_seconds"], 0)
 
+    # 这条用例真的跑满 3 个虚拟小时 = 360 轮完整 think()（每轮约 157 次 sqlite 连接开关），
+    # 不是被 mock 掉的小单测。在本机（4 vCPU，生产 daemon 同时跑）实测 204s–328s，
+    # 全局 --timeout=120 在 macOS 上够用、在这里必然超时。只放宽墙钟预算，断言一条没动。
+    @pytest.mark.timeout(900)
     def test_seventeenth_unknown_then_three_virtual_hours(self) -> None:
         base = FixtureModel()
         identities: list[str] = []
@@ -298,6 +305,43 @@ class UnknownGateTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT state FROM budget").fetchone()[0], "completed")
         self.assertEqual(self.wiring.used(), 1)
 
+    def test_reconcile_abandons_despite_mind_read_timeout(self) -> None:
+        """事故 20261029-064137：mind.db 读取被 SQL 时间限制中断（OperationalError:
+        interrupted）时，reconcile_model_calls 不得整体崩溃。否则一条 stale 的
+        dispatched_unknown 预算行永远无法被放弃，未知闸门（budget_status 里
+        state='dispatched_unknown' 即保守禁止新 thought）永久卡死，认知连续失败。
+        修复后：一次读不到 mind 应答应降级为“本次无 mind 结果”，继续按 launcher
+        回执/子进程存活/截止时间判定，于是该行照常被标记 unknown_abandoned。
+        """
+        import sqlite3
+
+        from daemon_wiring import UNKNOWN_ABANDON_SECONDS
+
+        with self.wiring.connect() as db:
+            db.execute(
+                "INSERT INTO budget(day,phase,state,call_identity,dispatched_at) "
+                "VALUES(?,'thought','dispatched_unknown','stuck',0)",
+                (self.wiring.day(),),
+            )
+
+        def interrupted() -> Any:
+            raise sqlite3.OperationalError("interrupted")
+
+        with (
+            patch.object(self.wiring.mind.store, "connection", side_effect=interrupted),
+            patch("daemon_wiring.time.time", return_value=UNKNOWN_ABANDON_SECONDS + 1),
+        ):
+            # 旧代码：mind 读取的 OperationalError 会冒出，本行直接报错（负控红）。
+            self.wiring.reconcile_model_calls()
+
+        with self.wiring.connect() as db:
+            self.assertEqual(
+                db.execute(
+                    "SELECT state FROM budget WHERE call_identity='stuck'"
+                ).fetchone()[0],
+                "unknown_abandoned",
+            )
+
     def test_degraded_received_reply_is_known_failure(self) -> None:
         import daemon_wiring
 
@@ -316,6 +360,170 @@ class UnknownGateTests(unittest.TestCase):
                 self.wiring.model("{}", "thought")
         with self.wiring.connect() as db:
             self.assertEqual(db.execute("SELECT state FROM budget").fetchone()[0], "failed")
+
+
+def _scratch_base() -> str:
+    """Private 0700 scratch parent owned by the current user.
+
+    The old implementation preferred /private/tmp to match the macOS product
+    root guard; on Linux that path does not exist, so use a private temp root
+    instead of failing to construct a fixture. Behaviour on macOS is unchanged
+    in substance (still a private, user-owned directory)."""
+    return str(private_scratch_base())
+
+
+class ProviderRejectionAndLocalInvalidTests(unittest.TestCase):
+    """BRAIN-001/ENG-004 (provider_rejected) and ENG-003 (local_invalid)."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(
+            prefix="jarvis-fix-tests-failures-", dir=_scratch_base()
+        )
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name) / "data"
+        self.now = 1792137600.0
+        self.wiring = self.make()
+
+    def make(self) -> Wiring:
+        import chat_launcher
+
+        root = chat_launcher.prepare_root(self.root)
+        return Wiring(root, FixtureModel(), fixture=True, clock=lambda: self.now)
+
+    def test_provider_rejected_402_is_known_allowance_failure_not_unknown(self) -> None:
+        """BRAIN-001/ENG-004: a 402 must become a coded failure, never unknown."""
+        import daemon_wiring
+
+        stable = StableModel(self.root, {}, "FAKE-private", self.wiring.timeline_id)
+        with patch.object(
+            daemon_wiring.launcher,
+            "launch",
+            return_value={
+                "ok": True,
+                "generation_degraded": True,
+                "model_request_state": "provider_rejected",
+                "provider_status": 402,
+                "provider_error_code": "allowance",
+            },
+        ):
+            self.wiring.raw_model = stable
+            with self.assertRaisesRegex(RuntimeError, "allowance"):
+                self.wiring.model("{}", "thought")
+        with self.wiring.connect() as db:
+            state, error_type = db.execute("SELECT state,error_type FROM budget").fetchone()
+        self.assertEqual(state, "failed")
+        self.assertEqual(error_type, "allowance")
+        # A determinate failure must not freeze the read-only thought phase
+        # behind the unknown gate, and must set the dedicated backoff.
+        status = self.wiring.budget_status("thought")
+        self.assertFalse(status["unknown"])
+        self.assertGreater(status["failure_wait_seconds"], 0)
+
+    def test_provider_rejected_falls_back_to_status_when_code_missing(self) -> None:
+        """Older/partial launcher receipts without provider_error_code still classify."""
+        import daemon_wiring
+
+        stable = StableModel(self.root, {}, "FAKE-private", self.wiring.timeline_id)
+        with patch.object(
+            daemon_wiring.launcher,
+            "launch",
+            return_value={
+                "ok": True,
+                "generation_degraded": True,
+                "model_request_state": "provider_rejected",
+                "provider_status": 429,
+            },
+        ):
+            self.wiring.raw_model = stable
+            with self.assertRaisesRegex(RuntimeError, "rate_limited"):
+                self.wiring.model("{}", "thought")
+        with self.wiring.connect() as db:
+            self.assertEqual(
+                db.execute("SELECT error_type FROM budget").fetchone()[0], "rate_limited"
+            )
+
+    def test_provider_rejected_5xx_is_busy_not_unknown(self) -> None:
+        import daemon_wiring
+
+        stable = StableModel(self.root, {}, "FAKE-private", self.wiring.timeline_id)
+        with patch.object(
+            daemon_wiring.launcher,
+            "launch",
+            return_value={
+                "ok": True,
+                "generation_degraded": True,
+                "model_request_state": "provider_rejected",
+                "provider_status": 503,
+                "provider_error_code": "busy",
+            },
+        ):
+            self.wiring.raw_model = stable
+            with self.assertRaisesRegex(RuntimeError, "busy"):
+                self.wiring.model("{}", "thought")
+        with self.wiring.connect() as db:
+            state, error_type = db.execute("SELECT state,error_type FROM budget").fetchone()
+        self.assertEqual(state, "failed")
+        self.assertEqual(error_type, "busy")
+
+    def test_launcher_not_dispatched_is_known_local_invalid_failure(self) -> None:
+        """ENG-003: a confirmed-never-dispatched launcher failure is not unknown."""
+        import chat_launcher
+        import daemon_wiring
+
+        stable = StableModel(self.root, {}, "FAKE-private", self.wiring.timeline_id)
+        with patch.object(
+            daemon_wiring.launcher,
+            "launch",
+            side_effect=chat_launcher.NotDispatched("synthetic local validation failure"),
+        ):
+            self.wiring.raw_model = stable
+            with self.assertRaisesRegex(RuntimeError, "local_invalid"):
+                self.wiring.model("{}", "thought")
+        with self.wiring.connect() as db:
+            state, error_type = db.execute("SELECT state,error_type FROM budget").fetchone()
+        self.assertEqual(state, "failed")
+        self.assertEqual(error_type, "local_invalid")
+        status = self.wiring.budget_status("thought")
+        self.assertFalse(status["unknown"])
+
+    def test_plain_launcher_error_still_remains_unknown(self) -> None:
+        """A LauncherError that is NOT NotDispatched keeps today's safe default."""
+        import chat_launcher
+        import daemon_wiring
+
+        stable = StableModel(self.root, {}, "FAKE-private", self.wiring.timeline_id)
+        with patch.object(
+            daemon_wiring.launcher,
+            "launch",
+            side_effect=chat_launcher.LauncherError("synthetic ambiguous dispatch"),
+        ):
+            self.wiring.raw_model = stable
+            with self.assertRaisesRegex(RuntimeError, "ModelOutcomeUnknown"):
+                self.wiring.model("{}", "thought")
+        with self.wiring.connect() as db:
+            self.assertEqual(
+                db.execute("SELECT state FROM budget").fetchone()[0], "dispatched_unknown"
+            )
+
+    def test_daemon_call_identity_lookup_uses_an_index_not_a_full_scan(self) -> None:
+        """BRAIN-003: reconcile_model_calls' mind.db join must hit an index.
+
+        Without daemon_call_identity_v1, this predicate forces SQLite to
+        evaluate json_extract(payload,'$.context._daemon_call_identity') for
+        every model_call row; the plan would show a bare SCAN of entries
+        aliased 'c'. With the index, the plan names it explicitly.
+        """
+        with self.wiring.mind.store.connection() as db:
+            plan = db.execute(
+                "EXPLAIN QUERY PLAN SELECT r.payload FROM entries r JOIN entries c ON "
+                "json_extract(r.payload,'$.call_id')=c.id "
+                "WHERE r.category='model_response' AND c.category='model_call' "
+                "AND json_extract(c.payload,'$.context._daemon_call_identity')=? LIMIT 1",
+                ("probe",),
+            ).fetchall()
+        plan_text = " ".join(str(row["detail"]) for row in plan)
+        self.assertIn("daemon_call_identity_v1", plan_text)
+        self.assertNotIn("SCAN c", plan_text)
 
 
 if __name__ == "__main__":

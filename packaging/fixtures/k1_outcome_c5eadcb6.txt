@@ -1,0 +1,38 @@
+def _note_owned_outcome(self, job_id: str, *, state: str,
+                            error_code: str | None = None, reviews: Any = None) -> list[str]:
+        gate = self.approval_gate
+        store = getattr(gate, "store", None)
+        if store is None:
+            # Lightweight observer adapters have no approval rows to misattribute.
+            return gate.note_outcome(job_id, state=state, error_code=error_code)
+        if state == STATE_REVIEWING:
+            return []
+        owned: set[str] = set()
+        ownership_proven = False
+        for event in self.journal.events(job_id):
+            if event["event"] == "submit":
+                payload = event.get("payload", {})
+                # Missing is legacy uncertainty; [] proves no execution owner.
+                if "k1_review_ids" in payload:
+                    ownership_proven = True
+                    owned.update(payload["k1_review_ids"])
+        pending = reviews if reviews is not None else store.planned_self_reviews(job_id=job_id)
+        updated: list[str] = []
+        for review in pending:
+            review_id = review["review_id"]
+            if (review["decision"] not in {"allow", "execute"}
+                    and review.get("mode") == "on" and review_id not in owned):
+                # Only an effective interception proves this review did not run.
+                outcome = "denied"
+            elif review_id not in owned:
+                # No durable ownership is not evidence that execution never ran.
+                outcome = "superseded" if ownership_proven else "unknown"
+            else:
+                outcome = {"SUCCEEDED": "committed", "FAILED": "failed",
+                           "CANCELED": "failed", "REJECTED": "failed"}.get(state, "unknown")
+            if store.finish_planned_self_review(
+                review_id, outcome=outcome, event="self_review.outcome",
+                payload={"state": state, "error_code": error_code, "outcome": outcome},
+            ):
+                updated.append(review_id)
+        return updated

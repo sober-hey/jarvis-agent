@@ -14,11 +14,13 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import session_resume as protocol
+from evidence_support import private_scratch_base
 
 
 def _scratch():
-    root = Path.home() / ".jarvis"
-    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # 每次新建属当前用户、0700 的私有临时根目录（TMPDIR 下，不写死 macOS 路径，
+    # 也不依赖真实 ~/.jarvis 的权限：CI/容器里它可能是 0755）。
+    root = private_scratch_base()
     if root.stat().st_mode & 0o777 != 0o700:
         raise AssertionError(f"test data root is not 0700: {root}")
     return root

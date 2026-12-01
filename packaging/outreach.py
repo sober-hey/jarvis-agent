@@ -12,6 +12,7 @@ import fcntl
 import json
 import logging
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -19,8 +20,8 @@ import threading
 import uuid
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, replace
-from datetime import datetime, timedelta
+from dataclasses import asdict, dataclass, field, replace
+from datetime import UTC, datetime, timedelta
 from email import policy
 from email.message import EmailMessage
 from email.utils import format_datetime
@@ -29,6 +30,8 @@ from pathlib import Path
 from typing import Any, Literal, Protocol, cast
 from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
+
+import local_clock
 
 CST = ZoneInfo("Asia/Shanghai")
 DEDUPE_WINDOW = timedelta(hours=6)
@@ -47,14 +50,101 @@ DEFAULT_RECIPIENT = "sir@example.invalid"
 DEFAULT_SENDER = "jarvis@example.invalid"
 
 # iMessage 出站：脚本路径与收件号码属于部署环境信息，不写死在源码里。
-# 真机上用环境变量覆盖；未配置时该通道不可用（调用方应据此降级到 web/email）。
+# 真机上用环境变量覆盖；未配置时该通道不可用——imessage_configured() 必须为假，
+# daemon_wiring 据此既不把 imessage_available 置真，也不注入 RealIMessageAdapter。
 IM_SEND_SCRIPT = Path(
     os.environ.get("JARVIS_IM_SEND_SCRIPT", str(Path.home() / ".hermes/scripts/im_send.py"))
 )
-IMESSAGE_SIR = os.environ.get("JARVIS_IMESSAGE_SIR", "+8610000000000")
+# 不设占位默认值：未配置/空/格式不对都等于"没配置"，绝不会是一个看起来真实、
+# 实际发送后到达陌生人的号码。
+IMESSAGE_SIR = os.environ.get("JARVIS_IMESSAGE_SIR") or None
+_IMESSAGE_SIR_PATTERN = re.compile(r"^\+\d{8,15}$")
+# 比发送脚本的 subprocess timeout 更长：dispatch_due 一开始发现的、比这更久
+# 之前落下的 sending 标记，只可能是上一次进程崩溃留下的，绝不会是本进程自己
+# 正在发送的那条（本进程在 return 前总会把自己 stage 的每条都 finalize 掉）。
+IMESSAGE_SEND_TIMEOUT = 120
+STALE_SENDING_AFTER = timedelta(seconds=IMESSAGE_SEND_TIMEOUT + 30)
+# needs_author retry backoff (reviewer MINOR): a persistently failing render
+# must not be retried every single dispatch_intents call forever. No hard
+# cap on attempt count, but the interval climbs 1/5/15/60 minutes and stays
+# at 60 once reached.
+NEEDS_AUTHOR_BACKOFF = (
+    timedelta(minutes=1),
+    timedelta(minutes=5),
+    timedelta(minutes=15),
+    timedelta(minutes=60),
+)
+
+
+def _ttl_from_env(name: str, default_minutes: int) -> timedelta:
+    """Positive integer minutes from the environment, else the shipped default."""
+    raw = os.environ.get(name)
+    if raw:
+        try:
+            parsed = int(raw)
+        except ValueError:
+            parsed = 0
+        if parsed > 0:
+            return timedelta(minutes=parsed)
+    return timedelta(minutes=default_minutes)
+
+
+# 2026-10-28: a queued thought ages. Sir 08:24 收到一条 00:24 写的“午夜已过”，
+# 因为 DNS 故障把一个 2.5 小时前的 low intent 照样渲染、照样发出。low/normal
+# 超过上限就过期不发送（原行与审计事件都保留）；high/emergency 不设上限——
+# 急事晚到也比不到强——但渲染时必须知道它产生于何时、现在是何时，见
+# dispatch_intents 注入的 queued_at / now_local / age_minutes。
+LOW_INTENT_TTL = _ttl_from_env("JARVIS_OUTREACH_LOW_TTL_MINUTES", 60)
+NORMAL_INTENT_TTL = _ttl_from_env("JARVIS_OUTREACH_NORMAL_TTL_MINUTES", 180)
+INTENT_TTL: dict[str, timedelta | None] = {
+    "low": LOW_INTENT_TTL,
+    "normal": NORMAL_INTENT_TTL,
+    "high": None,
+    "emergency": None,
+}
+
+
+def intent_created_at(value: str) -> datetime:
+    """Parse an intents.created_at stamp; a naive one is local (enqueue default)."""
+    moment = datetime.fromisoformat(value)
+    return moment if moment.tzinfo is not None else moment.replace(tzinfo=CST)
+
+
+def _needs_author_backoff(attempts: int) -> timedelta:
+    index = min(max(attempts, 1), len(NEEDS_AUTHOR_BACKOFF)) - 1
+    return NEEDS_AUTHOR_BACKOFF[index]
+
+
+
+def imessage_configured() -> bool:
+    """False unless a plausible recipient and the send script both exist.
+
+    Checked both at adapter-injection time (daemon_wiring picks the fake
+    adapter and imessage_available=False otherwise) and defensively inside
+    RealIMessageAdapter itself. No placeholder value is ever treated as configured.
+    """
+    return (
+        IMESSAGE_SIR is not None
+        and _IMESSAGE_SIR_PATTERN.match(IMESSAGE_SIR) is not None
+        and IM_SEND_SCRIPT.is_file()
+    )
+
+
+class DeliveryFailed(Exception):
+    """A ChannelAdapter confirmed the external side effect did not happen."""
+
+
+class DeliveryUnknown(Exception):
+    """A ChannelAdapter cannot confirm whether the external side effect occurred.
+
+    At-most-once: callers must record this outcome as unknown, never sent or
+    failed, and must never resend automatically.
+    """
+
+
 type Urgency = Literal["low", "normal", "high", "emergency"]
 type Channel = Literal["web", "email", "both", "voice", "imessage", "auto"]
-type Status = Literal["queued", "sent", "suppressed", "failed"]
+type Status = Literal["queued", "sent", "suppressed", "failed", "sending", "unknown"]
 type MessageRow = tuple[str, str, str, str, str, str, str | None, int]
 type DeliveryRow = tuple[int, str, str, str, str, str, str, str, str]
 
@@ -95,6 +185,19 @@ class Delivery:
 
 
 @dataclass(frozen=True)
+class _StagedImessageSend:
+    """A committed 'sending' marker, not yet handed to the real adapter.
+
+    draft.key is the unique delivery id written with the sending events;
+    finalize must run outside any write transaction and then record the
+    outcome (sent/failed/unknown) in a fresh one.
+    """
+
+    draft: Delivery
+    messages: tuple[Message, ...]
+
+
+@dataclass(frozen=True)
 class SirState:
     """Supplied by the caller, never inferred from a chat window or session."""
 
@@ -103,6 +206,11 @@ class SirState:
     imessage_available: bool = False
     web_available: bool = True
     can_interrupt: bool = True
+    # 2026-10-28 Sir 令：对他的通信窗口改为邮件，不再用 iMessage。
+    # JARVIS_CONTACT_CHANNEL=email 时，除语音外一律走邮件（outbox → mail_bridge 真发）。
+    email_primary: bool = field(
+        default_factory=lambda: os.environ.get("JARVIS_CONTACT_CHANNEL") == "email"
+    )
 
 
 def select_channel(urgency: Urgency, state: SirState) -> Channel:
@@ -110,10 +218,14 @@ def select_channel(urgency: Urgency, state: SirState) -> Channel:
     if urgency == "emergency":
         if state.voice_available:
             return "voice"
+        if state.email_primary:
+            return "email"
         if state.imessage_available:
             return "imessage"
     elif state.voice_available and state.can_interrupt and not state.studying:
         return "voice"
+    if state.email_primary:
+        return "email"
     if urgency == "high" and state.imessage_available:
         return "imessage"
     return "web" if state.web_available else "email"
@@ -131,10 +243,15 @@ class FakeVoiceAdapter:
 
 
 class RealIMessageAdapter:
-    """Explicit opt-in transport; errors are audited, never raised or retried.
+    """Explicit opt-in transport; the outcome is always raised, never guessed.
 
-    The channel protocol returns None, so queue ``sent`` remains a handoff,
-    not a transport receipt. Read imessage.log for the actual send outcome.
+    Only a confirmed ``ok: true`` from the send script returns normally (the
+    caller may then record ``sent``). Every other outcome raises either
+    DeliveryFailed (nothing happened: unconfigured, missing script/interpreter,
+    non-zero exit, or the script's own explicit failure) or DeliveryUnknown
+    (we cannot tell whether the external side effect occurred: a timeout
+    after the process was killed, or an unparseable response from a process
+    that did exit zero). imessage.log always gets a best-effort audit record.
     """
 
     def deliver(self, delivery: Delivery, data_root: Path) -> None:
@@ -143,13 +260,25 @@ class RealIMessageAdapter:
             "delivery_key": delivery.key,
             "ok": False,
         }
+        if not imessage_configured():
+            record["error_type"] = "ImessageUnconfigured"
+            self._audit(record, data_root)
+            raise DeliveryFailed("imessage_unconfigured")
+        # imessage_configured() already proved this is not None, but strict
+        # Pyright cannot narrow a module global across a function boundary;
+        # narrow it locally right before the one use that needs a plain str.
+        recipient = IMESSAGE_SIR
+        if recipient is None:
+            record["error_type"] = "ImessageUnconfigured"
+            self._audit(record, data_root)
+            raise DeliveryFailed("imessage_unconfigured")
         try:
             result = subprocess.run(
                 [
                     sys.executable,
                     str(IM_SEND_SCRIPT),
                     "--to",
-                    IMESSAGE_SIR,
+                    recipient,
                     "--signature",
                     "JARVIS",
                     delivery.text,
@@ -157,21 +286,48 @@ class RealIMessageAdapter:
                 cwd=str(IM_SEND_SCRIPT.parent),
                 capture_output=True,
                 text=True,
-                timeout=120,
+                timeout=IMESSAGE_SEND_TIMEOUT,
                 check=False,
             )
-            record["returncode"] = result.returncode
-            record["stderr"] = result.stderr.strip()
-            payload: object = json.loads(result.stdout)
-            record["result"] = payload
-            record["ok"] = (
-                result.returncode == 0
-                and isinstance(payload, dict)
-                and cast(dict[str, Any], payload).get("ok") is True
-            )
-        except Exception as error:
+        except subprocess.TimeoutExpired as error:
+            # The script may have already handed the message to Messages.app
+            # before being killed; we genuinely cannot tell. Never "sent",
+            # and never a confirmed failure either.
             record["error_type"] = type(error).__name__
             record["error"] = str(error)
+            self._audit(record, data_root)
+            raise DeliveryUnknown("imessage_send_timeout") from error
+        except OSError as error:
+            # The process never started (missing interpreter/script,
+            # permissions): nothing happened, so this is a confirmed failure.
+            record["error_type"] = type(error).__name__
+            record["error"] = str(error)
+            self._audit(record, data_root)
+            raise DeliveryFailed("imessage_send_unavailable") from error
+        record["returncode"] = result.returncode
+        record["stderr"] = result.stderr.strip()
+        if result.returncode != 0:
+            self._audit(record, data_root)
+            raise DeliveryFailed(f"imessage_script_exit_{result.returncode}")
+        try:
+            payload: object = json.loads(result.stdout)
+        except ValueError as error:
+            # Exit 0 but the response cannot be read: the script ran to
+            # completion, so AppleScript may already have sent the message;
+            # an unreadable confirmation is unknown, not a clean failure.
+            record["error_type"] = type(error).__name__
+            record["error"] = str(error)
+            self._audit(record, data_root)
+            raise DeliveryUnknown("imessage_response_unparseable") from error
+        record["result"] = payload
+        ok = isinstance(payload, dict) and cast(dict[str, Any], payload).get("ok") is True
+        record["ok"] = ok
+        self._audit(record, data_root)
+        if not ok:
+            raise DeliveryFailed("imessage_script_reported_failure")
+
+    @staticmethod
+    def _audit(record: dict[str, Any], data_root: Path) -> None:
         try:
             data_root.mkdir(parents=True, exist_ok=True, mode=0o700)
             fd = os.open(data_root / "imessage.log", os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
@@ -318,6 +474,17 @@ class Outreach:
                     key TEXT PRIMARY KEY REFERENCES deliveries(key), payload TEXT NOT NULL
                 );
             """)
+            # Backward-compatible migration: older outreach.db files predate
+            # needs_author retry backoff (reviewer MINOR). attempts defaults
+            # to 0 and next_attempt_at to NULL for every pre-existing row, so
+            # they are immediately eligible exactly like before this change.
+            intent_columns = {row[1] for row in db.execute("PRAGMA table_info(intents)")}
+            for name, kind in {
+                "attempts": "INTEGER NOT NULL DEFAULT 0",
+                "next_attempt_at": "TEXT",
+            }.items():
+                if name not in intent_columns:
+                    db.execute(f"ALTER TABLE intents ADD COLUMN {name} {kind}")
             for table in ("messages", "events", "deliveries", "intent_events", "delivery_metadata"):
                 for action in ("UPDATE", "DELETE"):
                     db.execute(
@@ -368,19 +535,28 @@ class Outreach:
         if "\r" in reason or "\n" in reason:
             raise ValueError("reason must be a single line")
         message_id = uuid.uuid4().hex
+        staged_imessage: _StagedImessageSend | None = None
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             duplicate = False
             if dedupe_key is not None and urgency != "emergency":
+                # 'sending' is the three-stage-delivery in-flight marker (staged,
+                # external call outside the write lock, finalized): it must block
+                # like 'queued', not fall through the ~120-150s window it opens.
+                # 'unknown' means the external side effect may already have
+                # happened; dedupe must treat it like 'sent' (windowed), never
+                # as if nothing happened, or a periodic caller (e.g. a health
+                # sentinel reusing the same dedupe_key) would get a second send.
                 duplicate = (
                     db.execute(
                         """
                     SELECT 1 FROM messages m WHERE dedupe_key=?
                     AND created_at<=? AND urgency!='emergency'
                     AND ((SELECT status FROM events WHERE message_id=m.id
-                          ORDER BY id DESC LIMIT 1)='queued'
+                          ORDER BY id DESC LIMIT 1) IN ('queued','sending')
                          OR EXISTS(SELECT 1 FROM events e WHERE e.message_id=m.id
-                                   AND e.status='sent' AND e.created_at>? AND e.created_at<=?))
+                                   AND e.status IN ('sent','unknown')
+                                   AND e.created_at>? AND e.created_at<=?))
                     LIMIT 1
                 """,
                         (
@@ -412,7 +588,16 @@ class Outreach:
                 selected = (
                     select_channel(urgency, state or SirState()) if channel == "auto" else channel
                 )
-                self._deliver(db, [self._get(db, message_id)], moment, "single", selected)
+                if selected == "imessage":
+                    # External send must never happen while holding this
+                    # write transaction; stage now, finalize after commit.
+                    staged_imessage = self._stage_imessage_send(
+                        db, [self._get(db, message_id)], moment, "single"
+                    )
+                else:
+                    self._deliver(db, [self._get(db, message_id)], moment, "single", selected)
+        if staged_imessage is not None:
+            self._finalize_imessage_send(staged_imessage, moment)
         return message_id
 
     def enqueue_intent(self, intent: dict[str, Any], *, now: datetime | None = None) -> str:
@@ -524,7 +709,7 @@ class Outreach:
                     """SELECT i.payload,i.created_at,d.created_at
                     FROM intents i LEFT JOIN deliveries d ON d.key=i.delivery_key
                     WHERE i.created_at<=? AND (
-                        i.status IN ('queued','generating','generated')
+                        i.status IN ('queued','generating','generated','needs_author')
                         OR (d.created_at>? AND d.created_at<=?))""",
                     (moment.isoformat(), (moment - DEDUPE_WINDOW).isoformat(), moment.isoformat()),
                 ):
@@ -567,6 +752,33 @@ class Outreach:
             (key, json.dumps(event, ensure_ascii=False)),
         )
 
+    def withdraw_intent(
+        self, id: str, *, now: datetime | None = None, reason: str = "superseded"
+    ) -> bool:
+        """Retire a not-yet-authored intent so dispatch_intents never renders it.
+
+        Only 'queued'/'needs_author' rows move to the terminal 'withdrawn' state;
+        a row already being generated or committed is left alone (its words may
+        already be on their way). Taken under the same intents.lock as
+        dispatch_intents, so it cannot race a render that has not started yet.
+        Returns True when this call withdrew the intent.
+        """
+        moment = now or datetime.now(CST)
+        with (self.root / "intents.lock").open("a+b") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                with self._connect() as db:
+                    changed = db.execute(
+                        "UPDATE intents SET status='withdrawn' WHERE id=? "
+                        "AND status IN ('queued','needs_author')",
+                        (id,),
+                    ).rowcount
+                    if changed:
+                        self._intent_event(db, id, moment, "withdrawn", {"reason": reason})
+                    return bool(changed)
+            finally:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+
     def intent_history(self, id: str) -> list[dict[str, Any]]:
         """Append-only structured audit, including suppression and emergency bypass."""
         with self._connect() as db:
@@ -574,6 +786,34 @@ class Outreach:
                 "SELECT payload FROM intent_events WHERE intent_id=? ORDER BY id", (id,)
             ).fetchall()
         return [cast(dict[str, Any], json.loads(row[0])) for row in rows]
+
+    def pending_intents(self, *, limit: int = 50) -> list[dict[str, Any]]:
+        """还没长出正文的意图（``queued`` / ``needs_author``），给投递前复核用。
+
+        只读：不拿 intents.lock、不改状态。真正的撤回走 ``withdraw_intent``，
+        那里有锁，且只认这两个状态——已经生成好正文的行不动（话可能已经在路上）。
+        """
+        with self._connect() as db:
+            rows = db.execute(
+                "SELECT id,payload,status,created_at FROM intents "
+                "WHERE status IN ('queued','needs_author') ORDER BY rowid LIMIT ?",
+                (int(limit),),
+            ).fetchall()
+        pending: list[dict[str, Any]] = []
+        for identity, payload, status, created_at in rows:
+            try:
+                source = cast(dict[str, Any], json.loads(payload))
+            except (TypeError, ValueError):
+                continue
+            pending.append(
+                {
+                    "id": str(identity),
+                    "status": str(status),
+                    "created_at": str(created_at),
+                    "payload": source,
+                }
+            )
+        return pending
 
     def delivery_metadata(self, key: str) -> dict[str, Any]:
         """Source provenance committed in the same transaction as the delivery."""
@@ -609,13 +849,16 @@ class Outreach:
                 blocks.remove("offline")
         return blocks
 
-    @staticmethod
-    def _fallback_intent(source: dict[str, Any], error_type: str) -> dict[str, Any]:
-        return {"text": source["reason"], "generation_degraded": True, "error_type": error_type}
-
     def _render_intent(
         self, source: dict[str, Any], author: Callable[[dict[str, Any]], dict[str, Any]]
-    ) -> dict[str, Any]:
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        """Return (generated, None) on success or (None, error_type) on failure.
+
+        A failure must never surface the internal source fact as words
+        addressed to Sir; the caller marks the intent needs_author instead
+        of inventing or echoing a sentence (constraint 2: words come from
+        the model, never a hardcoded or raw machine string).
+        """
         try:
             raw = cast(Callable[[dict[str, Any]], object], author)(json.loads(json.dumps(source)))
             if not isinstance(raw, dict):
@@ -633,9 +876,9 @@ class Outreach:
             }
             if isinstance(generated.get("error_type"), str):
                 result["error_type"] = generated["error_type"]
-            return result
+            return result, None
         except Exception as error:
-            return self._fallback_intent(source, type(error).__name__)
+            return None, type(error).__name__
 
     def _commit_intent(
         self,
@@ -699,6 +942,59 @@ class Outreach:
             )
         return result
 
+    def _mark_needs_author(
+        self, db: sqlite3.Connection, key: str, now: datetime, error_type: str
+    ) -> None:
+        """Record a failed/unknown render attempt and schedule the next
+        retry with backoff (reviewer MINOR: no cap on attempts, but never
+        retried every single dispatch_intents round forever).
+        """
+        row = db.execute("SELECT attempts FROM intents WHERE id=?", (key,)).fetchone()
+        attempts = cast(int, row[0] if row is not None else 0) + 1
+        next_attempt_at = (now + _needs_author_backoff(attempts)).isoformat()
+        db.execute(
+            "UPDATE intents SET status='needs_author',attempts=?,next_attempt_at=? WHERE id=?",
+            (attempts, next_attempt_at, key),
+        )
+        self._intent_event(db, key, now, "needs_author", {"error_type": error_type})
+
+    def _expire_stale_intent(
+        self,
+        key: str,
+        source: dict[str, Any],
+        created_at: str,
+        now: datetime,
+        age: timedelta,
+        ttl: timedelta,
+    ) -> None:
+        """Retire a thought that aged out; keep the row and the audit trail.
+
+        Nothing is deleted and no words are invented: the intent stops before any
+        author call, so an "aged" observation can never reach Sir as if it were
+        current. ``committed`` rows are excluded by the caller (they already own a
+        durable delivery that only needs its outbox write).
+        """
+        with self._connect() as db:
+            db.execute(
+                "UPDATE intents SET status='expired' WHERE id=? "
+                "AND status IN ('queued','generating','generated','needs_author')",
+                (key,),
+            )
+            self._intent_event(
+                db,
+                key,
+                now,
+                "expired",
+                {
+                    "reason": "stale",
+                    "urgency": source.get("urgency"),
+                    "queued_at": created_at,
+                    "now_local": local_clock.local_stamp(now),
+                    "age_minutes": int(age.total_seconds() // 60),
+                    "ttl_minutes": int(ttl.total_seconds() // 60),
+                },
+            )
+
     def _generate_intent(
         self,
         key: str,
@@ -707,22 +1003,37 @@ class Outreach:
         cached: str | None,
         now: datetime,
         author: Callable[[dict[str, Any]], dict[str, Any]],
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | None:
+        """None means no sendable, model-authored text exists yet.
+
+        The intent is left/marked needs_author and dispatch_intents must not
+        commit or deliver anything for it this round. Never falls back to
+        the internal source reason or a hardcoded sentence (constraint 2).
+        """
         if status == "generated" and cached is not None:
             return cast(dict[str, Any], json.loads(cached))
         if status == "generating":
-            # The previous lock holder died somewhere around the external call.
-            # At-most-once authoring beats speculative repeat model requests.
-            generated = self._fallback_intent(source, "GenerationOutcomeUnknown")
-        else:
+            # The previous lock holder died somewhere around the external
+            # call; its outcome is unknown. At-most-once authoring: never
+            # retry this specific stuck attempt inline. A fresh attempt with
+            # a new claimed_at happens on a later dispatch_intents call, no
+            # sooner than the backoff schedule allows.
             with self._connect() as db:
                 db.execute("BEGIN IMMEDIATE")
-                db.execute(
-                    "UPDATE intents SET status='generating',claimed_at=? WHERE id=?",
-                    (now.isoformat(), key),
-                )
-                self._intent_event(db, key, now, "generating", {})
-            generated = self._render_intent(source, author)
+                self._mark_needs_author(db, key, now, "GenerationOutcomeUnknown")
+            return None
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute(
+                "UPDATE intents SET status='generating',claimed_at=? WHERE id=?",
+                (now.isoformat(), key),
+            )
+            self._intent_event(db, key, now, "generating", {})
+        generated, error_type = self._render_intent(source, author)
+        if generated is None:
+            with self._connect() as db:
+                self._mark_needs_author(db, key, now, error_type or "RenderFailed")
+            return None
         with self._connect() as db:
             db.execute(
                 "UPDATE intents SET status='generated',generated=? WHERE id=?",
@@ -787,6 +1098,10 @@ class Outreach:
     ) -> list[Delivery]:
         """Render ready source intents and hand off to durable local channels only.
 
+        low/normal intents older than their TTL are expired unread (see
+        INTENT_TTL); every intent that does reach the author carries
+        queued_at / now_local / age_minutes so late words stay truthful.
+
         The POSIX advisory lock serializes dispatchers, including rendering, but
         no SQLite write transaction is held while the author runs. Never call
         this method recursively from render. No real transport is invoked.
@@ -800,17 +1115,40 @@ class Outreach:
                     if online:
                         db.execute("UPDATE intent_presence SET offline_sent=0")
                     rows = cast(
-                        list[tuple[str, str, str, str | None]],
+                        list[tuple[str, str, str, str | None, str]],
                         db.execute(
-                            "SELECT id,payload,status,generated FROM intents WHERE status IN "
-                            "('queued','generating','generated','committed') AND created_at<=? "
+                            "SELECT id,payload,status,generated,created_at FROM intents "
+                            "WHERE status IN "
+                            "('queued','generating','generated','committed','needs_author') "
+                            "AND created_at<=? "
+                            # A needs_author intent whose backoff has not elapsed yet is
+                            # left for a later round (reviewer MINOR); every other status
+                            # is unaffected by next_attempt_at.
+                            "AND (status!='needs_author' OR next_attempt_at IS NULL "
+                            "OR next_attempt_at<=?) "
                             "ORDER BY CASE json_extract(payload,'$.urgency') "
                             "WHEN 'emergency' THEN 0 WHEN 'high' THEN 1 ELSE 2 END,rowid",
-                            (moment.isoformat(),),
+                            (moment.isoformat(), moment.isoformat()),
                         ).fetchall(),
                     )
-                for key, payload, status, cached in rows:
+                for key, payload, status, cached, created_at in rows:
                     source = cast(dict[str, Any], json.loads(payload))
+                    # Tell the author (and the audit trail) when this thought was
+                    # formed and what Sir's local clock says now. ``age_minutes`` is
+                    # monotonic from created_at, so a high-urgency intent delivered
+                    # late is written about a present that actually exists.
+                    age = max(timedelta(0), moment - intent_created_at(created_at))
+                    source["queued_at"] = created_at
+                    source["now_local"] = local_clock.local_stamp(moment)
+                    source["age_minutes"] = int(age.total_seconds() // 60)
+                    ttl = INTENT_TTL.get(str(source.get("urgency")))
+                    # committed rows already own a durable delivery and only wait
+                    # for the outbox write; expiring them would strand that row.
+                    if ttl is not None and status != "committed" and age > ttl:
+                        self._expire_stale_intent(
+                            key, source, created_at, moment, age, ttl
+                        )
+                        continue
                     existing = self._existing_intent_delivery(key)
                     if existing is not None:
                         if self._finish_intent(existing, moment):
@@ -832,6 +1170,12 @@ class Outreach:
                         if status == "committed" and cached is not None
                         else self._generate_intent(key, source, status, cached, moment, render)
                     )
+                    if generated is None:
+                        # No model-authored words exist yet (render failed or
+                        # a crashed attempt's outcome is unknown); the intent
+                        # is left needs_author for a later cycle. Nothing may
+                        # be delivered to Sir from this round.
+                        continue
                     result = self._commit_intent(
                         key, source, generated, moment, online=online, bypass=bypass
                     )
@@ -871,6 +1215,19 @@ class Outreach:
     def get(self, message_id: str) -> Message:
         with self._connect() as db:
             return self._get(db, message_id)
+
+    def find_by_dedupe_key(self, dedupe_key: str) -> list[Message]:
+        """One dedupe key's rows, newest first.
+
+        The daily-digest once-per-day guard must survive a restart, so it reads this
+        persistent record instead of any in-process flag.
+        """
+        with self._connect() as db:
+            rows = db.execute(
+                "SELECT id FROM messages WHERE dedupe_key=? ORDER BY created_at DESC",
+                (str(dedupe_key),),
+            ).fetchall()
+            return [self._get(db, str(row[0])) for row in rows]
 
     def history(self, message_id: str) -> list[StateEvent]:
         with self._connect() as db:
@@ -957,8 +1314,6 @@ class Outreach:
                 self._write_email(draft)
             elif channel == "voice":
                 self.voice_adapter.deliver(draft, self.root)
-            elif channel == "imessage":
-                self.imessage_adapter.deliver(draft, self.root)
         except (OSError, ValueError) as error:
             for item in messages:
                 self._event(db, item.id, now, "failed", f"local outbox: {type(error).__name__}")
@@ -993,6 +1348,199 @@ class Outreach:
             self._event(db, item.id, now, "sent", f"local channel delivery {result.id}; {kind}")
         return result
 
+    def _stage_imessage_send(
+        self, db: sqlite3.Connection, messages: list[Message], now: datetime, kind: str
+    ) -> _StagedImessageSend | None:
+        """Commit a 'sending' marker (a unique delivery id) and return; the
+        caller must invoke _finalize_imessage_send only after this
+        transaction has committed, so the external call never runs while
+        this (or any) write transaction holds the SQLite write lock.
+        """
+        first = messages[0]
+        key = uuid.uuid5(
+            uuid.NAMESPACE_URL, "jarvis-outreach:" + ":".join(m.id for m in messages)
+        ).hex
+        if kind == "single":
+            text = first.text
+        elif self.digest_builder is None:
+            return None  # only the caller may author words for Sir
+        else:
+            text = self.digest_builder(tuple(messages), kind)
+            if not text.strip():
+                raise ValueError("caller digest_builder returned empty text")
+        reason = first.reason
+        urgency: Urgency = (
+            "normal" if any(m.urgency == "normal" for m in messages) else first.urgency
+        )
+        draft = Delivery(
+            0,
+            key,
+            now.isoformat(),
+            urgency,
+            reason,
+            text,
+            "imessage",
+            kind,
+            tuple(m.id for m in messages),
+        )
+        for item in messages:
+            self._event(db, item.id, now, "sending", f"imessage delivery {key} sending")
+        return _StagedImessageSend(draft, tuple(messages))
+
+    @staticmethod
+    def _insert_imessage_fallback(
+        db: sqlite3.Connection,
+        *,
+        seed: str,
+        urgency: Urgency,
+        reason: str,
+        text: str,
+        message_ids: tuple[str, ...],
+        outcome: Status,
+        now: datetime,
+    ) -> Delivery:
+        """A high/emergency iMessage attempt ended failed/unknown: surface the
+        same model-authored words on the existing web channel/deliveries/
+        web_events mechanism instead of letting an unreachable alert vanish
+        silently (reviewer MAJOR). This never re-sends iMessage -- it is a
+        local, additional visibility record only, keyed off the original
+        attempt so it cannot duplicate across retries of this same send.
+        The outcome is recorded as a machine-readable delivery_metadata
+        field, never as new hardcoded Sir-facing prose.
+        """
+        fallback_key = uuid.uuid5(uuid.NAMESPACE_URL, "jarvis-outreach-fallback:" + seed).hex
+        kind = f"imessage_fallback_{outcome}"
+        cursor = db.execute(
+            """INSERT INTO deliveries
+            (key,created_at,urgency,reason,text,channel,kind,message_ids)
+            VALUES(?,?,?,?,?,'web',?,?)""",
+            (fallback_key, now.isoformat(), urgency, reason, text, kind, json.dumps(message_ids)),
+        )
+        db.execute(
+            "INSERT INTO delivery_metadata VALUES(?,?)",
+            (
+                fallback_key,
+                json.dumps(
+                    {"imessage_fallback": True, "imessage_outcome": outcome},
+                    ensure_ascii=False,
+                ),
+            ),
+        )
+        return Delivery(
+            int(cursor.lastrowid or 0),
+            fallback_key,
+            now.isoformat(),
+            urgency,
+            reason,
+            text,
+            "web",
+            kind,
+            message_ids,
+        )
+
+    def _finalize_imessage_send(
+        self, staged: _StagedImessageSend, now: datetime
+    ) -> Delivery | None:
+        """Call the adapter with no SQLite write transaction held, then
+        record the outcome in a brand-new transaction. Never resends: a
+        failed or unknown outcome is terminal for this delivery attempt.
+        A failed/unknown outcome for high/emergency urgency additionally
+        gets a web-channel fallback delivery (reviewer MAJOR) so Sir and
+        monitoring are not left with a silently dropped alert.
+        """
+        draft = staged.draft
+        outcome: Status
+        try:
+            self.imessage_adapter.deliver(draft, self.root)
+            outcome = "sent"
+            detail = f"imessage delivery {draft.key} sent"
+        except DeliveryUnknown as error:
+            outcome = "unknown"
+            detail = f"imessage delivery {draft.key} unknown: {type(error).__name__}"
+        except (DeliveryFailed, OSError, ValueError) as error:
+            outcome = "failed"
+            detail = f"imessage delivery {draft.key} failed: {type(error).__name__}"
+        result: Delivery | None = None
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if outcome == "sent":
+                cursor = db.execute(
+                    """INSERT INTO deliveries
+                    (key,created_at,urgency,reason,text,channel,kind,message_ids)
+                    VALUES(?,?,?,?,?,?,?,?)""",
+                    (
+                        draft.key,
+                        draft.created_at,
+                        draft.urgency,
+                        draft.reason,
+                        draft.text,
+                        draft.channel,
+                        draft.kind,
+                        json.dumps(draft.message_ids),
+                    ),
+                )
+                result = Delivery(
+                    int(cursor.lastrowid or 0),
+                    draft.key,
+                    draft.created_at,
+                    draft.urgency,
+                    draft.reason,
+                    draft.text,
+                    draft.channel,
+                    draft.kind,
+                    draft.message_ids,
+                )
+            elif draft.urgency in ("high", "emergency"):
+                result = self._insert_imessage_fallback(
+                    db,
+                    seed=draft.key,
+                    urgency=draft.urgency,
+                    reason=draft.reason,
+                    text=draft.text,
+                    message_ids=draft.message_ids,
+                    outcome=outcome,
+                    now=now,
+                )
+            for item in staged.messages:
+                self._event(db, item.id, now, outcome, detail[:500])
+        return result
+
+    def _reconcile_stale_sending(self, db: sqlite3.Connection, now: datetime) -> None:
+        """Crash recovery: a 'sending' marker left over from a process that
+        died between staging and finalizing an external send is never
+        retried; it becomes 'unknown' for existing reconciliation/operator
+        handling. Age-gated by STALE_SENDING_AFTER so this can never touch
+        this process's own in-flight send (always resolved before
+        dispatch_due returns). High/emergency messages also get the same
+        web-channel fallback visibility as the normal finalize path, since
+        this is the same 'unknown, maybe delivered' outcome, just discovered
+        on a later process's startup instead of inline.
+        """
+        cutoff = (now - STALE_SENDING_AFTER).isoformat()
+        rows = db.execute(
+            """
+            SELECT m.id FROM messages m WHERE
+            (SELECT status FROM events WHERE message_id=m.id ORDER BY id DESC LIMIT 1)='sending'
+            AND (SELECT created_at FROM events WHERE message_id=m.id
+                 ORDER BY id DESC LIMIT 1)<=?
+            """,
+            (cutoff,),
+        ).fetchall()
+        for (message_id,) in rows:
+            message = self._get(db, message_id)
+            self._event(db, message_id, now, "unknown", "stale sending reconciled to unknown")
+            if message.urgency in ("high", "emergency"):
+                self._insert_imessage_fallback(
+                    db,
+                    seed="stale:" + message_id,
+                    urgency=message.urgency,
+                    reason=message.reason,
+                    text=message.text,
+                    message_ids=(message_id,),
+                    outcome="unknown",
+                    now=now,
+                )
+
     def dispatch_due(
         self,
         now: datetime | None = None,
@@ -1003,8 +1551,10 @@ class Outreach:
     ) -> list[Delivery]:
         moment = _now(now)
         sent: list[Delivery] = []
+        staged_imessage: list[_StagedImessageSend] = []
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
+            self._reconcile_stale_sending(db, moment)
             rows = cast(
                 list[tuple[str]],
                 db.execute(
@@ -1070,7 +1620,19 @@ class Outreach:
                 urgency = (
                     "normal" if any(i.urgency == "normal" for i in items) else items[0].urgency
                 )
-                if urgency in ("low", "normal"):
+                # 日报是承诺给 Sir 的固定投递（P5 F5.4 / S5.4.2）：不占主动推送配额，
+                # 也不受「每小时普通消息」上限压制。以前日报直接调 _deliver、绕开这段；
+                # 改走 outreach.enqueue 之后必须在派发口显式豁免，否则白天普通消息一多，
+                # 19:00 的日报就被这里静默跳过（实测：2 条普通消息即触发）。
+                digest = (
+                    items[0].reason == "daily_digest"
+                    or any(
+                        getattr(m, "dedupe_key", None)
+                        and str(m.dedupe_key).startswith("digest:")
+                        for m in items
+                    )
+                )
+                if urgency in ("low", "normal") and not digest:
                     regular = [d for d in recent if d.urgency in ("low", "normal")]
                     if len(regular) >= REGULAR_HOURLY_LIMIT:
                         continue
@@ -1080,12 +1642,26 @@ class Outreach:
                     ):
                         continue
                 kind = batch_kind if batch_kind in ("quiet", "study") else "single"
-                result = self._deliver(db, items, moment, kind, channel)
-                if result is not None:
-                    sent.append(result)
-                    recent.append(result)
-                    if kind == "study":
-                        studied_channels.add(channel)
+                if channel == "imessage":
+                    # The external call must never run while this (or any)
+                    # write transaction holds the lock: stage now, call the
+                    # real adapter after this transaction commits below.
+                    staged = self._stage_imessage_send(db, items, moment, kind)
+                    if staged is not None:
+                        staged_imessage.append(staged)
+                        if kind == "study":
+                            studied_channels.add(channel)
+                else:
+                    result = self._deliver(db, items, moment, kind, channel)
+                    if result is not None:
+                        sent.append(result)
+                        recent.append(result)
+                        if kind == "study":
+                            studied_channels.add(channel)
+        for staged in staged_imessage:
+            result = self._finalize_imessage_send(staged, moment)
+            if result is not None:
+                sent.append(result)
         return sent
 
     def web_events(self, after_id: int = 0, *, limit: int = 100) -> list[Delivery]:
@@ -1239,7 +1815,6 @@ def main() -> None:
 
 def self_evaluate() -> dict[str, object]:
     """Describe delivery semantics without accessing the user's outbox."""
-    from datetime import timezone
 
     return {
         "module": "outreach",
@@ -1257,7 +1832,7 @@ def self_evaluate() -> dict[str, object]:
             "Add transport-specific idempotency and reconciliation receipts before claiming end-to-end delivery guarantees.",
             "Measure acknowledgement and retry outcomes separately from local queue handoff while retaining caller-authored digest text.",
         ],
-        "last_evaluated_at": datetime.now(timezone.utc).isoformat(),
+        "last_evaluated_at": datetime.now(UTC).isoformat(),
     }
 
 

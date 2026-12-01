@@ -12,13 +12,15 @@ from unittest.mock import patch
 
 import product_config
 import task_api as task
+import tool_policy
+from evidence_support import private_scratch_base
 from tool_router import ToolRouter
 
 
 class RealTaskTests(unittest.TestCase):
     def setUp(self):
         # Data roots cannot overlap Hermes or source. No system temporary path.
-        self.temp = tempfile.TemporaryDirectory(prefix="jarvis-task-real-", dir="/Users/sober")
+        self.temp = tempfile.TemporaryDirectory(prefix="jarvis-task-real-", dir=private_scratch_base())
         self.addCleanup(self.temp.cleanup)
         self.parent = Path(self.temp.name)
         self.root = self.parent / "data"
@@ -43,8 +45,19 @@ class RealTaskTests(unittest.TestCase):
         self.key = self.parent / "api.key"
         self.key.write_text("FAKE-private-task-key")
         self.key.chmod(0o600)
+        # These cases cover execution/ledger semantics with the gate explicitly
+        # opened; the default execution-approval pause is tested in
+        # packaging/test_tool_policy.py.
         self.router = ToolRouter(
-            allowed_roots=[self.workspace], data_root=self.root, repo_root=self.workspace
+            allowed_roots=[self.workspace],
+            data_root=self.root,
+            repo_root=self.workspace,
+            policy=tool_policy.ToolPolicy(
+                self.parent / "policy" / "approvals",
+                config=tool_policy.PolicyConfig.from_mapping(
+                    {"rules": [{"tool": "*", "action": "allow", "code": "test_allow_all"}]}
+                ),
+            ),
         )
 
     def submit(self, steps=None, **kw):
@@ -114,6 +127,7 @@ class RealTaskTests(unittest.TestCase):
         )
         self.assertEqual(result["status"], "failed", result)
         self.assertEqual(result["steps"][0]["result"]["status"], "denied")
+        self.assertFalse(result["reconciliation_required"], result)
         self.assertFalse(target.exists())
         self.assertIsNone(result["steps"][1]["attempt"])
 
@@ -303,32 +317,60 @@ class RealTaskTests(unittest.TestCase):
                 }
             ]
         )
-        process = subprocess.run(
+        python = str(packaging / "runtime/engine-venv/bin/python3")
+
+        def submit_cli():
+            return subprocess.run(
+                [
+                    # Absolute product paths: the CLI must not depend on the caller's cwd.
+                    python,
+                    str(packaging / "jarvis.py"),
+                    "task",
+                    "submit",
+                    "--config",
+                    str(self.config),
+                    "--data-dir",
+                    str(self.root),
+                    "--input",
+                    str(self.input),
+                    "--instruction",
+                    instruction,
+                    "--allowed-root",
+                    str(self.workspace),
+                    "--publish",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+
+        # --publish approves publishing only: the write waits at the execution gate.
+        process = submit_cli()
+        self.assertEqual(process.returncode, 0, process.stderr)
+        waiting = json.loads(process.stdout)
+        self.assertEqual(waiting["provider"], "tool-plan-v1")
+        self.assertEqual(waiting["status"], "awaiting_execution_approval", waiting)
+        self.assertFalse(target.exists())
+        approval_id = waiting["pending_execution_approval"]["approval_id"]
+        approved = subprocess.run(
             [
-                # Absolute product paths: the CLI must not depend on the caller's cwd.
-                str(packaging / "runtime/engine-venv/bin/python3"),
-                str(packaging / "jarvis.py"),
-                "task",
-                "submit",
-                "--config",
-                str(self.config),
+                python,
+                str(packaging / "tool_policy.py"),
                 "--data-dir",
                 str(self.root),
-                "--input",
-                str(self.input),
-                "--instruction",
-                instruction,
-                "--allowed-root",
-                str(self.workspace),
-                "--publish",
+                "approve",
+                approval_id,
             ],
             capture_output=True,
             text=True,
             timeout=10,
         )
+        self.assertEqual(approved.returncode, 0, approved.stderr)
+        self.assertEqual(json.loads(approved.stdout)["status"], "completed")
+        self.assertEqual(target.read_text(), "cli executed")
+        process = submit_cli()
         self.assertEqual(process.returncode, 0, process.stderr)
         result = json.loads(process.stdout)
-        self.assertEqual(result["provider"], "tool-plan-v1")
         self.assertEqual(result["status"], "completed", result)
         self.assertEqual(target.read_text(), "cli executed")
 

@@ -1,0 +1,15 @@
+[Unit]
+# 影子期第 7 天（2026-11-03 09:00）跑一次去留判定，之后的复核由 Hermes 手动决定。
+# 一次性定时器：安装后由 jarvis-gliner-verdict.timer 触发 jarvis-gliner-verdict.service。
+Description=JARVIS GLiNER 去留判定定时器（2026-11-03 09:00 一次性）
+
+[Timer]
+# 固定日期：影子从 2026-10-27 起，第 7 天出结论。
+OnCalendar=2026-11-03 09:00:00
+# 若到点机器不在线，开机后补跑一次。
+Persistent=true
+AccuracySec=1min
+Unit=jarvis-gliner-verdict.service
+
+[Install]
+WantedBy=timers.target

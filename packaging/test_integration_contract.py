@@ -6,12 +6,13 @@ No product imports, credentials, source DB reads, model calls or runtime starts.
 
 from __future__ import annotations
 
-from dataclasses import fields, replace
 import importlib.util
-from pathlib import Path
 import tempfile
 import unittest
+from dataclasses import fields, replace
+from pathlib import Path
 
+from evidence_support import private_scratch_base
 from integration_registry import (
     CORE_MODULES,
     MIGRATION_WHITELIST,
@@ -187,8 +188,7 @@ class RegistryAPITests(unittest.TestCase):
                 )
 
     def test_obvious_placeholder_hook_is_not_an_implementation(self):
-        scratch = Path("/Users/sober/.hermes/cache/scratch/integration-registry")
-        scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
+        scratch = private_scratch_base()
         with tempfile.TemporaryDirectory(prefix="hook-", dir=scratch) as folder:
             root = Path(folder)
             for body in ("pass", "return None", "raise NotImplementedError", "..."):
@@ -201,8 +201,7 @@ class RegistryAPITests(unittest.TestCase):
                 self.assertFalse(IntegrationRegistry(root)._has_self_evaluate(c), body)
 
     def test_fixture_capability_metadata_is_not_trusted(self):
-        scratch = Path("/Users/sober/.hermes/cache/scratch/integration-registry")
-        scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
+        scratch = private_scratch_base()
         with tempfile.TemporaryDirectory(prefix="capability-", dir=scratch) as folder:
             root = Path(folder)
             (root / "capabilities.py").write_text(
@@ -253,8 +252,7 @@ class RegistryAPITests(unittest.TestCase):
             self.assertIn(text, issues)
 
     def test_scan_rejects_a_future_module_without_registration(self):
-        scratch = Path("/Users/sober/.hermes/cache/scratch/integration-registry")
-        scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
+        scratch = private_scratch_base()
         with tempfile.TemporaryDirectory(prefix="admission-", dir=scratch) as folder:
             root = Path(folder)
             (root / "future_feature.py").write_text("")
@@ -354,6 +352,10 @@ class ProductIntegrationContractTests(unittest.TestCase):
         dynamic = {
             ("bootstrap", "jarvis"),  # runpy.run_path(with_name('jarvis.py'))
             ("jarvis_ui", "jarvis_socket"),  # socket wire consumer, no Python import
+            ("jarvis_socket", "capabilities"),  # importlib.import_module("capabilities")
+            ("jarvis_socket", "tool_router"),  # importlib.import_module("tool_router")
+            ("delegation_lane", "delegation_child"),  # spawned subprocess via sandbox_backend.wrap, no import
+            ("voice_piper", "piper_worker"),  # spawned subprocess under piper-venv, no import
             ("senses.api", "__init__"),  # package import path bridge
             ("daemon_wiring", "senses.api"),  # senses.__init__ reexports poll_all
             ("integration_registry", "capabilities"),  # AST file reader, no import
@@ -425,8 +427,7 @@ class RegistryClosureTests(unittest.TestCase):
 
     def fixture_root(self):
         # mkdtemp creates a new 0700 directory; never reuse product data.
-        parent = Path.home() / ".jarvis"
-        parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        parent = private_scratch_base()
         self.assertEqual(parent.stat().st_mode & 0o777, 0o700)
         folder = tempfile.TemporaryDirectory(prefix="registry-contract-", dir=parent)
         self.addCleanup(folder.cleanup)
@@ -591,7 +592,7 @@ class RegistryClosureTests(unittest.TestCase):
 
     def test_projector_dependencies_form_the_real_knowledge_graph_incoming_edge(self):
         component = REGISTRY.get("kg_projector")
-        self.assertEqual(component.wiring.reads_from, ("inner_loop", "knowledge_graph"))
+        self.assertEqual(component.wiring.reads_from, ("inner_loop", "knowledge_graph", "product_home"))
         incoming = {
             c.component_id for c in REGISTRY.list() if "knowledge_graph" in c.wiring.reads_from
         }
@@ -682,7 +683,12 @@ class RegistryClosureTests(unittest.TestCase):
     def test_nonresident_orphan_reviews_are_exact_narrow_and_reasoned(self):
         from integration_registry import NONRESIDENT_ORPHAN_WHITELIST
 
-        self.assertEqual(set(NONRESIDENT_ORPHAN_WHITELIST), {"evidence_support", "linux_preflight"})
+        self.assertEqual(
+            set(NONRESIDENT_ORPHAN_WHITELIST),
+            {"evidence_support", "linux_preflight", "fake_device_mcp_server", "reflection_digest",
+                    "cron_runner", "android_agent", "app_checkout",
+                    "shortcut_forge_test_interpreter"},
+        )
         raw = {c.component_id for c in REGISTRY.orphans(include_nonresident=True)}
         self.assertEqual(raw, set(NONRESIDENT_ORPHAN_WHITELIST))
         audit = REGISTRY.self_evaluate()

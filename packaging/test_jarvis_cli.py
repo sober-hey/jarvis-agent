@@ -12,6 +12,7 @@ import signal
 import socket
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -24,14 +25,61 @@ from unittest.mock import patch
 
 import product_config as config
 import product_home as home
-from evidence_support import evidence_directory
+from evidence_support import evidence_directory, private_scratch_base
+
+try:  # pytest-timeout lives in the pytest runtime only, not engine-venv
+    import pytest
+except ModuleNotFoundError:  # pragma: no cover - unittest-only runtime
+    pytest = None  # type: ignore[assignment]
+
+
+def _slow_test(seconds: int):
+    """Override the suite-wide --timeout for one deliberately heavy test."""
+    if pytest is None:  # pragma: no cover
+        return lambda function: function
+    return pytest.mark.timeout(seconds)
+
+
+def _load_product_cli() -> Any:
+    """Load packaging/jarvis.py by path instead of by name.
+
+    ``src/jarvis/`` (the kernel package) shadows this CLI module whenever
+    ``src/`` precedes ``packaging/`` on sys.path; that silently turned 20 CLI
+    tests into ``AttributeError: module 'jarvis' has no attribute 'PROJECT'``.
+    Loading by path keeps the suite correct under either PYTHONPATH order.
+    """
+    import importlib.util
+
+    candidate = Path(__file__).resolve().parent / "jarvis.py"
+    spec = importlib.util.spec_from_file_location("jarvis_product_cli", candidate)
+    assert spec is not None and spec.loader is not None, candidate
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
 
 if TYPE_CHECKING:
-    from . import jarvis
+    from . import jarvis  # noqa: F401
 else:
-    import jarvis
+    jarvis = _load_product_cli()
 
 EVIDENCE = evidence_directory("jarvis-cli")
+
+
+def _cli_python() -> str:
+    """Interpreter used to launch real CLI subprocesses.
+
+    Prefer the workspace virtualenv (``<project>/.venv/bin/python``) when it
+    exists, but fall back to the interpreter running this test module when the
+    worktree has no ``.venv`` (e.g. a linked git worktree or a bare checkout).
+    The fallback keeps the real-subprocess tests self-consistent instead of
+    aborting with ``FileNotFoundError`` on the missing launcher.
+    """
+    candidate = jarvis.PROJECT / ".venv/bin/python"
+    if candidate.exists():
+        return str(candidate)
+    return sys.executable
 
 
 class ConfigCliTests(unittest.TestCase):
@@ -269,8 +317,12 @@ class ConfigCliTests(unittest.TestCase):
 class ChatCliTests(unittest.TestCase):
     def setUp(self) -> None:
         # The real launcher rejects source-tree and host-Hermes data roots.
+        # The launcher rejects shared or foreign-owned parents, so the temp
+        # root has to be a private per-user directory; the source tree's parent
+        # (/opt on Linux, the repo's parent on macOS) is root-owned in a normal
+        # install and mkdtemp there fails with EACCES.
         self.temp = tempfile.TemporaryDirectory(
-            dir=jarvis.PROJECT.parent, prefix=".jarvis-cli-test-"
+            dir=private_scratch_base(), prefix=".jarvis-cli-test-"
         )
         self.addCleanup(self.temp.cleanup)
         self.folder = Path(self.temp.name)
@@ -339,10 +391,13 @@ class ChatCliTests(unittest.TestCase):
 
     def run_cli(self, *args: str, **kwargs: Any) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            [str(jarvis.PROJECT / ".venv/bin/python"), "-B", str(Path(jarvis.__file__)), *args],
+            [_cli_python(), "-B", str(Path(jarvis.__file__)), *args],
             capture_output=True,
             text=True,
-            timeout=120,
+            # r3 实测：本用例 3 次 123s/128s/72s（load1 10.1–14.2），中位数 123s。
+            # 原 120s 内层预算比中位数还小，满载下必然 TimeoutExpired。
+            # 300s 覆盖最大实测 128s 的 2.3×，且小于外层 @_slow_test(369) 硬顶。
+            timeout=300,
             **kwargs,
         )
 
@@ -481,6 +536,9 @@ class ChatCliTests(unittest.TestCase):
             self.assertEqual(jarvis.main(self.chat_args("--key-file", str(self.key))), 0)
             self.assertEqual(output.getvalue(), '{"ok":true}')
 
+    # r3 实测（docs/reports/linux-regress/durations.md）：单独跑 3 次 123s/128s/72s，
+    # 中位数 123s，3×中位数 = 369s。只加墙钟预算，断言未改。
+    @_slow_test(369)  # 中位数 123s × 3
     def test_real_cli_chat_key_file_reaches_sessiondb(self) -> None:
         result = self.run_cli(*self.chat_args("--key-file", str(self.key), "--attempt-id", "first"))
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -508,7 +566,7 @@ class ChatCliTests(unittest.TestCase):
     def start_web(self, *extra: str, **kwargs: Any) -> tuple[subprocess.Popen[str], dict[str, Any]]:
         process = subprocess.Popen(
             [
-                str(jarvis.PROJECT / ".venv/bin/python"),
+                _cli_python(),
                 "-B",
                 str(Path(jarvis.__file__)),
                 *self.web_args(*extra),
@@ -741,7 +799,7 @@ class ChatCliTests(unittest.TestCase):
                         + ("time.sleep(90)" if ignore_stop else f"raise SystemExit({exit_code})")
                     )
                     child = real_spawn(
-                        [str(jarvis.PROJECT / ".venv/bin/python"), "-c", stub],
+                        [_cli_python(), "-c", stub],
                         stdout=subprocess.PIPE,
                         stderr=subprocess.DEVNULL,
                         start_new_session=True,
@@ -839,6 +897,30 @@ class ChatCliTests(unittest.TestCase):
                 self.assertFalse(defaults.exists())
         self.assertFalse((self.folder / "absent.key").exists())
         self.assertEqual(self.requests, [])
+
+
+class InterpreterResolutionTests(unittest.TestCase):
+    """Cover the .venv -> sys.executable fallback used to launch real CLIs."""
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory(
+            dir=private_scratch_base(), prefix=".jarvis-cli-interp-"
+        )
+        self.addCleanup(self.temp.cleanup)
+        self.project = Path(self.temp.name)
+
+    def test_missing_venv_falls_back_to_current_interpreter(self) -> None:
+        with patch.object(jarvis, "PROJECT", self.project):
+            self.assertFalse((self.project / ".venv/bin/python").exists())
+            self.assertEqual(_cli_python(), sys.executable)
+
+    def test_present_venv_is_preferred(self) -> None:
+        venv_python = self.project / ".venv" / "bin" / "python"
+        venv_python.parent.mkdir(parents=True)
+        venv_python.write_text("")
+        with patch.object(jarvis, "PROJECT", self.project):
+            self.assertTrue(venv_python.exists())
+            self.assertEqual(_cli_python(), str(venv_python))
 
 
 if __name__ == "__main__":

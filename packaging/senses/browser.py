@@ -10,7 +10,7 @@ from .base import Adapter, CursorStore, Payload, SenseEvent, digest, number, par
 
 def self_evaluate() -> dict[str, object]:
     """Report browser adapter loss and privacy boundaries without reading history."""
-    from datetime import UTC
+    from datetime import UTC, datetime
 
     return {
         "module": "senses.browser",

@@ -23,13 +23,28 @@ Group=jarvis
 WorkingDirectory=/opt/jarvis
 Environment=PYTHONUNBUFFERED=1
 Environment=JARVIS_HOME=/var/lib/jarvis
+# BLOCKER (independent review 2026-10-24): voice_volcengine.py's
+# DEFAULT_KEY_PATH and voice_dashscope.py's KEY_PATH both hardcode
+# Path.home()/".jarvis"/<key file> with no CLI override (unlike
+# --token-file/--config/--brain-key below, which already point at
+# /etc/jarvis); voice_gateway.py's own UTTERANCE_DIR does the same. systemd
+# does not populate $HOME for User= units unless PAMName= is configured (no
+# PAM stack here) or it is set explicitly, so without this line those three
+# reads/writes would miss -- not silently read some *other* home, just fail
+# outright, since nothing else in this unit creates $HOME's fallback value.
+# Pin it to the jarvis user's actual home (matches `useradd --home
+# /var/lib/jarvis` in deploy/README.md) so Path.home()/".jarvis" resolves to
+# /var/lib/jarvis/.jarvis -- already inside ReadWritePaths=/var/lib/jarvis.
+Environment=HOME=/var/lib/jarvis
 # 语音子系统隔离在 /opt/jarvis/voice/，同时依赖 packaging/ 里的 inner_loop 等模块。
 Environment=PYTHONPATH=/opt/jarvis/voice:/opt/jarvis/packaging
-LoadCredential=voice-token:/etc/jarvis/voice-gateway.token
-LoadCredential=volc-api-key:/etc/jarvis/volcengine.key
-LoadCredential=dashscope-key:/etc/jarvis/dashscope.key
+# ENG-006: see jarvis-daemon.service for why LoadCredential (0400) cannot work
+# with product_config's 0600-owned-by-current-user check; same fix (option a)
+# applies here: dedicated `jarvis` user, 0600 files under /etc/jarvis directly.
 StateDirectory=jarvis
 LogsDirectory=jarvis
+ConfigurationDirectory=jarvis
+ConfigurationDirectoryMode=0700
 
 ProtectSystem=strict
 ProtectHome=yes

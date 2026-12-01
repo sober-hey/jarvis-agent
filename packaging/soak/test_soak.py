@@ -509,5 +509,72 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(summary["queues"]["handoff"]["unaccounted_max"], 0)
 
 
+class RawEvidenceRetentionTests(unittest.TestCase):
+    """SURF-002 (AUDIT_COWORK_20261023): run()'s cleanup of the real data
+    root and code snapshot must depend on the soak run's own verdict, not
+    just on whether the process tree happened to exit without survivors.
+    should_discard_raw_evidence() is the extracted decision; these tests
+    exercise it directly (fast, no subprocess) since run() itself requires a
+    real frozen snapshot and supervisor stack to exercise end to end (see
+    test_fake_integration_snapshot_recovery_and_cleanup below for that path).
+    """
+
+    @staticmethod
+    def runner() -> Any:
+        spec = importlib.util.spec_from_file_location(
+            "local_soak_runner_evidence", Path(__file__).with_name("run_soak.py")
+        )
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_all_checks_passed_no_survivors_discards(self) -> None:
+        runner = self.runner()
+        self.assertTrue(
+            runner.should_discard_raw_evidence(
+                {"a": True, "b": True}, error_type_present=False, survivors=[]
+            )
+        )
+
+    def test_a_failed_check_retains_even_with_clean_process_exit(self) -> None:
+        # This is the exact bug: the run judged itself FAILED (one check is
+        # False) but every tracked process still exited cleanly (survivors
+        # is empty). The old code's condition was `if not survivors:` alone,
+        # which discarded the evidence this run most needed to keep.
+        runner = self.runner()
+        self.assertFalse(
+            runner.should_discard_raw_evidence(
+                {"both_kills_injected": True, "jarvis-daemon_recovered": False},
+                error_type_present=False,
+                survivors=[],
+            )
+        )
+
+    def test_survivors_retain_regardless_of_checks(self) -> None:
+        runner = self.runner()
+        self.assertFalse(
+            runner.should_discard_raw_evidence(
+                {"a": True, "b": True}, error_type_present=False, survivors=[4242]
+            )
+        )
+
+    def test_exception_during_run_retains_regardless_of_checks(self) -> None:
+        runner = self.runner()
+        self.assertFalse(
+            runner.should_discard_raw_evidence(
+                {"a": True, "b": True}, error_type_present=True, survivors=[]
+            )
+        )
+
+    def test_no_checks_at_all_is_not_vacuously_a_pass(self) -> None:
+        # all({}) is True in Python; a run that crashed before recording any
+        # check must not accidentally satisfy "every check passed".
+        runner = self.runner()
+        self.assertFalse(
+            runner.should_discard_raw_evidence({}, error_type_present=True, survivors=[])
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

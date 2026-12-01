@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import tempfile
 import unittest
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
+from unittest.mock import patch
 
 import capabilities
+import inner_loop_fts
 from curiosity import Curiosity, confidence
 from inner_loop import MindStore, Record
 
@@ -115,6 +119,30 @@ class CuriosityTests(unittest.TestCase):
         self.assertTrue(rows[0]["evidence_id"].startswith("profile:facts:"))
         self.assertEqual(rows[0]["recall_role"], "evidence")
 
+    def test_lexical_terms_drop_corpus_wide_bigrams_before_match(self) -> None:
+        """A 64-term query must not force bm25 over ~every document.
+
+        Production 2026-10-30: 64 bigrams matched 15,842/16,946 docs; bm25 alone
+        took 52ms and the whole ranking crossed its 120ms deadline. Terms found
+        in more than a quarter of the index buy no precision and are dropped
+        before the MATCH string is built; a genuinely rare term is kept.
+        """
+        curator = Curiosity(self.store)
+        for number in range(60):
+            self.store.append(
+                "thought",
+                {"text": f"通用词 召回 超时 例子 诊断 通道 失败 重试 词法 记录 {number}"},
+                source="test",
+            )
+        self.store.append("thought", {"text": "独特锚点代号"}, source="test")
+        curator.recall_index.sync(full=True)
+        query = ["通用", "用词", "召回", "超时", "例子", "诊断", "通道", "失败", "重试", "词法", "独特"]
+        with self.store.connection() as db:
+            kept = inner_loop_fts.select_lexical_terms(db, query)
+        self.assertLessEqual(len(kept), inner_loop_fts.LEXICAL_TERM_CAP)
+        self.assertIn("独特", kept)
+        self.assertNotIn("通用", kept)
+
     def test_lexical_timeout_cancels_query_and_connection_is_reusable(self) -> None:
         curator = Curiosity(self.store)
         for number in range(100):
@@ -130,6 +158,92 @@ class CuriosityTests(unittest.TestCase):
         )
         self.assertTrue(rows)
         self.assertEqual(info["status"], "ok")
+
+    def test_lexical_timeout_returns_degraded_doc_order_instead_of_nothing(self) -> None:
+        """A cold-page interruption must not empty the context corner.
+
+        The ranking statement is not retried wholesale (it contains committed
+        memory writes), but a bounded newest-first scan costs ~2ms and keeps
+        retrieval visible; the diagnostics stay honest (`timed_out`).
+        """
+        curator = Curiosity(self.store)
+        for number in range(200):
+            self.store.append("thought", {"text": f"紫晶传感器校准 {number}"}, source="test")
+        curator.recall_index.sync(full=True)
+        rows, info = curator.recall_index.search(
+            "紫晶传感器校准", [], as_of="2030-01-01T00:00:00+00:00", deadline_ms=0.0001
+        )
+        self.assertTrue(rows)
+        self.assertEqual(info["status"], "degraded")
+        self.assertTrue(info["timed_out"])
+        self.assertTrue(info["retry_failed"])
+
+    def test_degraded_fallback_keeps_the_query_and_drops_newest_unrelated(self) -> None:
+        """The fallback may lose bm25, never the relevance predicate.
+
+        The first version selected ``ORDER BY d.doc DESC`` with no MATCH at all,
+        so a handful of new unrelated thoughts became "recall evidence" for a
+        query they had nothing to do with. Here the newest documents are
+        unrelated and only older ones mention the query: a matching fallback
+        returns the old ones, and nothing from the new batch.
+        """
+        curator = Curiosity(self.store)
+        for number in range(40):
+            self.store.append("thought", {"text": f"紫晶传感器校准 第{number}次记录"}, source="test")
+        curator.recall_index.sync(full=True)
+        for number in range(30):
+            self.store.append(
+                "thought", {"text": f"无关的厨房采购清单 第{number}条"}, source="test"
+            )
+        curator.recall_index.sync(full=True)
+        rows, info = curator.recall_index.search(
+            "紫晶传感器校准", [], as_of="2030-01-01T00:00:00+00:00", deadline_ms=0.0001
+        )
+        self.assertEqual(info["status"], "degraded")
+        self.assertEqual(info["fallback"], "doc_order_matched")
+        self.assertTrue(rows)
+        self.assertTrue(all(r["recall_role"] == "evidence" for r in rows))
+        for row in rows:
+            blob = json.dumps(row, ensure_ascii=False)
+            self.assertIn("紫晶", blob)
+            self.assertNotIn("厨房采购", blob)
+
+    def test_degraded_fallback_is_empty_when_nothing_matches(self) -> None:
+        """No matching candidate means empty + timeout, not unrelated filler."""
+        curator = Curiosity(self.store)
+        for number in range(30):
+            self.store.append(
+                "thought", {"text": f"无关的厨房采购清单 第{number}条"}, source="test"
+            )
+        curator.recall_index.sync(full=True)
+        rows, info = curator.recall_index.search(
+            "紫晶传感器校准", [], as_of="2030-01-01T00:00:00+00:00", deadline_ms=0.0001
+        )
+        self.assertEqual(rows, [])
+        self.assertEqual(info["status"], "timeout")
+        self.assertTrue(info["timed_out"])
+        self.assertEqual(info["fallback_matches"], 0)
+
+    def test_unseen_terms_never_take_a_slot_from_a_matching_anchor(self) -> None:
+        """40 words the index never saw must not crowd out the one that hits.
+
+        ``df=0`` sorted first (rarest), filled the 32-slot cap, and the MATCH
+        string could consist only of nonexistent terms — turning a query that
+        had results into an empty one.
+        """
+        curator = Curiosity(self.store)
+        self.store.append("thought", {"text": "独特锚点代号"}, source="test")
+        for number in range(5):
+            self.store.append("thought", {"text": f"填充记录 {number}"}, source="test")
+        curator.recall_index.sync(full=True)
+        query = [f"zz{number:02d}" for number in range(40)] + ["独特"]
+        with self.store.connection() as db:
+            kept = inner_loop_fts.select_lexical_terms(db, query)
+        self.assertEqual(kept, ["独特"])
+        rows, _info = curator.recall_index.search(
+            " ".join(query), [], as_of="2030-01-01T00:00:00+00:00"
+        )
+        self.assertTrue(rows)
 
     def test_lexical_deleted_belief_and_stale_memory_never_starve_live_hit(self) -> None:
         as_of = "2030-01-01T00:00:00+00:00"
@@ -188,6 +302,17 @@ class CuriosityTests(unittest.TestCase):
         rows, _ = curator.recall_index.search("紫晶", [], as_of="2030-01-01T00:00:00+00:00")
         self.assertEqual(rows, [])
         self.assertNotIn("紫晶", task_query(self.store, "2030-01-01T00:00:00+00:00"))
+
+    def test_pending_events_skips_internal_round_markers_without_data(self) -> None:
+        from curiosity import event_evidence
+
+        curator = Curiosity(self.store)
+        self.store.append("event", {"round": 3, "phase": "context"}, source="test")
+        self.store.ingest("tool_result", {"result": {"text": "ok"}}, source="tool")
+        events = list(curator._pending_events([]))
+        self.assertFalse(any("round" in e["payload"] for e in events))
+        self.assertIsNone(event_evidence({"payload": {"round": 1}}, []))
+        self.assertIsNone(event_evidence({"payload": None}, []))
 
     def test_lexical_profile_ascii_key_has_word_boundaries_and_query_uses_pending(self) -> None:
         from inner_loop_fts import task_query
@@ -1556,6 +1681,100 @@ class KnowledgeGapTests(unittest.TestCase):
         self.assertEqual(len(self.store.entries("knowledge_gap")), 1)
 
 
+class DlcOriginRefsGateTests(unittest.TestCase):
+    """结构化来源（``origin_refs``）必须**只在** EPIPHANY / GAP_FILTER 开启时存在。
+
+    六个开关全 off 的承诺是\"行为与改动前逐字节一致\"：提示词里多一句话就会改变
+    模型输出，校验多认一个字段就会改变落账内容（rdp3 high #2）。
+    """
+
+    def setUp(self) -> None:
+        import os
+
+        import curiosity
+        from dlc_port import flags
+
+        self._os = os
+        self._curiosity = curiosity
+        self._flags = flags
+        # 六个开关一律显式置空：缺省与\"置空\"都是 off，但显式置空让结论不依赖
+        # 运行环境的残留变量。
+        self._base = {name: "" for name in flags.ENV_NAMES.values()}
+
+    @contextmanager
+    def _flags_set(self, **values: str):
+        with patch.dict(self._os.environ, {**self._base, **values}, clear=False):
+            yield
+
+    def test_prompt_is_byte_identical_when_every_switch_is_off(self) -> None:
+        with self._flags_set():
+            prompt = self._curiosity.instructions()
+            self.assertEqual(prompt, self._curiosity.INSTRUCTIONS)
+            self.assertNotIn("origin_refs", prompt)
+            # 常量本身也不许常驻那段话：拼进去一次就等于 off 档变了。
+            self.assertNotIn("origin_refs", self._curiosity.INSTRUCTIONS)
+
+    def test_prompt_only_mentions_origin_refs_when_a_gate_is_on(self) -> None:
+        for env, value in (
+            ("JARVIS_DLC_EPIPHANY", "on"),
+            ("JARVIS_DLC_GAP_FILTER", "on"),
+        ):
+            with self._flags_set(**{env: value}):
+                self.assertIn("origin_refs", self._curiosity.instructions(), env)
+        # shadow 的承诺同样是\"行为不变\"：只记录，不许改提示词。
+        for env in ("JARVIS_DLC_EPIPHANY", "JARVIS_DLC_GAP_FILTER"):
+            with self._flags_set(**{env: "shadow"}):
+                self.assertEqual(
+                    self._curiosity.instructions(), self._curiosity.INSTRUCTIONS, env
+                )
+        # 其余四个开关即使开也不涉及这条提示词。
+        for env in (
+            "JARVIS_DLC_OUTREACH_RECHECK",
+            "JARVIS_DLC_DREAM",
+            "JARVIS_DLC_COMMITMENT",
+            "JARVIS_DLC_AFFINITY",
+        ):
+            with self._flags_set(**{env: "on"}):
+                self.assertEqual(
+                    self._curiosity.instructions(), self._curiosity.INSTRUCTIONS, env
+                )
+
+    def test_validation_keeps_the_baseline_shape_when_the_gate_is_off(self) -> None:
+        row = {"subject": "Sir", "attribute": "磁盘占用到底是多少", "importance": 0.8, "reason": "查不清"}
+        with self._flags_set():
+            gaps = self._curiosity.validate_gaps([dict(row)])
+            # 与现网一致：不多写任何字段。
+            self.assertEqual(gaps, [row])
+            # 现网口径是\"字段集合必须完全一致\"：多一个字段就整批拒收。
+            with self.assertRaises(ValueError):
+                self._curiosity.validate_gaps([{**row, "origin_refs": ["a" * 32]}])
+
+    def test_malformed_origin_refs_drop_the_field_not_the_batch(self) -> None:
+        """来源写坏了 → 丢字段、标 ``unknown_origin``，同批其他缺口照收（rdp3 high #2）。
+
+        提示词主动引导模型填这个字段之后，一条超长的 id 让整批缺口被拒，就是把
+        \"来源写不清\"升级成\"这一轮什么都没记住\"。
+        """
+        good = {"subject": "Sir", "attribute": "磁盘占用到底是多少", "importance": 0.8, "reason": "查不清"}
+        bad_rows = [
+            {**good, "attribute": "内存占用到底是多少", "origin_refs": ["a" * 32] * 9},
+            {**good, "attribute": "网络延迟到底是多少", "origin_refs": "a" * 32},
+            {**good, "attribute": "温度到底是多少", "origin_refs": ["a" * 65]},
+            {**good, "attribute": "风扇转速到底是多少", "origin_refs": ["a" * 32, 7]},
+        ]
+        with self._flags_set(JARVIS_DLC_GAP_FILTER="on"):
+            gaps = self._curiosity.validate_gaps([good, *bad_rows])
+            self.assertEqual(len(gaps), 5)
+            self.assertNotIn("origin_refs", gaps[0])
+            for row in gaps[1:]:
+                self.assertNotIn("origin_refs", row)
+                self.assertIs(row.get("origin_unknown"), True)
+            # 干净的小写 id 照收。
+            clean = self._curiosity.validate_gaps([{**good, "origin_refs": ["a" * 32, "b" * 8]}])
+            self.assertEqual(clean[0]["origin_refs"], ["a" * 32, "b" * 8])
+            self.assertNotIn("origin_unknown", clean[0])
+
+
 class ForbiddenTermsTests(unittest.TestCase):
     def test_inner_source_text_has_no_acceptance_answer_terms(self) -> None:
         import capabilities as cap
@@ -1575,6 +1794,275 @@ class ForbiddenTermsTests(unittest.TestCase):
         )
         for term in ("住址", "定位", "核实位置", "老家"):
             self.assertNotIn(term, text)
+
+
+class PendingEventsScanScopeTests(unittest.TestCase):
+    """BRAIN-005: `_pending_events` must not degrade as the ledger/catalog grows."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(dir=Path.home())
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.root.chmod(0o700)
+        self.store = MindStore(self.root)
+
+    def test_irrelevant_categories_are_never_decoded(self) -> None:
+        # The old implementation decoded every ledger row (iter_entries with
+        # no category filter) regardless of category. A model_call row's
+        # payload is JSON (the index triggers on `entries` require it), but
+        # distinctive content lets us prove it is never passed to json.loads.
+        poison_marker = "poison-payload-should-never-be-decoded"
+        poison_payload = json.dumps({"context": poison_marker})
+        with self.store.connection() as db:
+            db.execute(
+                "INSERT INTO entries(id,category,created_at,source,payload,refs) "
+                "VALUES(?,?,?,?,?,?)",
+                ("poison", "model_call", datetime.now(UTC).isoformat(), "test", poison_payload, "[]"),
+            )
+        self.store.ingest("conversation", {"text": "正常事件"}, source="sir")
+        curiosity = Curiosity(self.store)
+        decoded: list[str] = []
+        original_loads = json.loads
+
+        def spy(value: object, *args: object, **kwargs: object) -> object:
+            if isinstance(value, str):
+                decoded.append(value)
+            return original_loads(value, *args, **kwargs)  # type: ignore[arg-type]
+
+        with patch("inner_loop.json.loads", spy):
+            context = curiosity.context([], [], 1)
+        self.assertEqual(len(context["pending_observations"]), 1)
+        self.assertNotIn(poison_payload, decoded)
+        self.assertFalse(any(poison_marker in text for text in decoded), decoded)
+
+    def test_available_flip_does_not_reset_or_rescan_cursor(self) -> None:
+        catalog_available = [
+            {"id": "sensor", "call": {"arguments": {"source": "sample"}}, "available": True}
+        ]
+        catalog_unavailable = [{**catalog_available[0], "available": False}]
+        self.store.ingest("conversation", {"text": "需要被扫描一次的事件"}, source="sir")
+        curiosity = Curiosity(self.store)
+        curiosity.context([], catalog_available, 1)
+        with self.store.connection() as db:
+            keys_before = {row[0] for row in db.execute("SELECT catalog FROM curiosity_cursor_v1")}
+        curiosity.context([], catalog_unavailable, 2)
+        with self.store.connection() as db:
+            keys_after = {row[0] for row in db.execute("SELECT catalog FROM curiosity_cursor_v1")}
+        # Same cursor key before/after: the fingerprint only covers id/source
+        # (event_evidence's own inputs), so flipping `available` at runtime
+        # (inner_runtime.py, after an "unavailable" tool result) never resets
+        # cutoff to 0 and never forces a full-ledger rescan.
+        self.assertEqual(keys_before, keys_after)
+        self.assertEqual(len(keys_after), 2)  # this catalog's key + "attention-v1"
+
+    def test_cursor_commits_are_batched_not_one_per_row(self) -> None:
+        for number in range(600):
+            self.store.ingest("conversation", {"text": f"事件 {number}"}, source="sir")
+        curiosity = Curiosity(self.store)
+        opens: list[int] = []
+        original = MindStore.connection
+
+        @contextmanager
+        def counting(self_store: MindStore):
+            opens.append(1)
+            with original(self_store) as db:
+                yield db
+
+        with patch.object(MindStore, "connection", counting):
+            pending = list(curiosity._pending_events([]))
+        self.assertEqual(len(pending), 600)  # none acknowledged: all surface as pending
+        # Previously: one brand-new write connection/transaction per matching
+        # row (600+ here). Batched commits (CURSOR_COMMIT_BATCH) bound this to
+        # a small, size-independent handful regardless of ledger size.
+        self.assertGreater(len(opens), 0)
+        self.assertLess(len(opens), 20)
+
+
+class RecallIndexResilienceTests(unittest.TestCase):
+    """BRAIN-006: RecallIndex must not abort a thinking round on lock contention."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(dir=Path.home())
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.root.chmod(0o700)
+        self.store = MindStore(self.root)
+
+    def test_connection_uses_the_shared_30s_busy_timeout(self) -> None:
+        curator = Curiosity(self.store)
+        with curator.recall_index.connection() as db:
+            self.assertEqual(db.execute("PRAGMA busy_timeout").fetchone()[0], 30000)
+        self.assertEqual(inner_loop_fts.RECALL_BUSY_TIMEOUT_MS, 30000)
+
+    def test_search_degrades_on_lock_contention_instead_of_raising(self) -> None:
+        curator = Curiosity(self.store)
+        records: list[tuple[str, dict[str, object]]] = []
+        self.store.recorder = lambda event, **fields: records.append((event, dict(fields)))
+        blocker = sqlite3.connect(self.store.path, timeout=1)
+        self.addCleanup(blocker.close)
+        blocker.execute("BEGIN EXCLUSIVE")
+        try:
+            # Shrink the wait so the test is fast and deterministic; the
+            # assertion below is on the returned status, not on timing.
+            with patch.object(inner_loop_fts, "RECALL_BUSY_TIMEOUT_MS", 20):
+                rows, diagnostics = curator.recall_index.search(
+                    "测试查询", [], as_of=datetime.now(UTC).isoformat()
+                )
+        finally:
+            blocker.rollback()
+        self.assertEqual(rows, [])
+        self.assertEqual(diagnostics["status"], "locked")
+        # 降级不是静默：锁定导致的最终失败必须进账本，且与 interrupted 分开计。
+        self.assertEqual(
+            records,
+            [
+                (
+                    "sql_read_failed",
+                    {
+                        "point": "recall_ranked_search",
+                        "attempts": 1,
+                        "cause": "locked",
+                        "final": True,
+                    },
+                )
+            ],
+        )
+
+    def test_search_records_final_failure_when_ranking_is_interrupted(self) -> None:
+        """A blown SQL budget during ranking must leave a countable line."""
+        curator = Curiosity(self.store)
+        records: list[tuple[str, dict[str, object]]] = []
+        self.store.recorder = lambda event, **fields: records.append((event, dict(fields)))
+
+        class InterruptingConnection:
+            """Real connection whose SELECTs fail once the memory sync committed.
+
+            That is exactly the shape of mind.db's instruction budget firing in
+            the read-heavy ranking phase: writes already committed, reads cut.
+            """
+
+            _conn: sqlite3.Connection
+            _committed: bool
+
+            def __init__(self, conn: sqlite3.Connection) -> None:
+                object.__setattr__(self, "_conn", conn)
+                object.__setattr__(self, "_committed", False)
+
+            def __getattr__(self, name: str) -> object:
+                return getattr(self._conn, name)
+
+            def __setattr__(self, name: str, value: object) -> None:
+                if name.startswith("_"):
+                    object.__setattr__(self, name, value)
+                else:
+                    setattr(self._conn, name, value)
+
+            def commit(self) -> None:
+                object.__setattr__(self, "_committed", True)
+                self._conn.commit()
+
+            def execute(self, sql: str, *args: object) -> sqlite3.Cursor:
+                if self._committed and sql.lstrip().upper().startswith("SELECT"):
+                    raise sqlite3.OperationalError("interrupted")
+                return self._conn.execute(sql, *args)
+
+            def __enter__(self) -> "InterruptingConnection":
+                self._conn.__enter__()
+                return self
+
+            def __exit__(self, *exc: object) -> object:
+                return self._conn.__exit__(*exc)
+
+        real_connect = sqlite3.connect
+
+        def connect_and_interrupt(*args: object, **kwargs: object) -> object:
+            return InterruptingConnection(real_connect(*args, **kwargs))  # type: ignore[arg-type]
+
+        with patch("inner_loop_fts.sqlite3.connect", side_effect=connect_and_interrupt):
+            rows, diagnostics = curator.recall_index.search(
+                "测试查询", [], as_of=datetime.now(UTC).isoformat()
+            )
+        self.assertEqual(rows, [])
+        self.assertEqual(diagnostics["status"], "timeout")
+        self.assertTrue(diagnostics["retry_failed"])
+        self.assertEqual(
+            records,
+            [
+                (
+                    "sql_read_failed",
+                    {
+                        "point": "recall_ranked_search",
+                        "attempts": 1,
+                        "cause": "interrupted",
+                        "final": True,
+                    },
+                )
+            ],
+        )
+
+    def test_search_commits_memory_sync_before_the_long_read_phase(self) -> None:
+        curator = Curiosity(self.store)
+        memory = {
+            "id": "m1",
+            "content": "需要被同步进索引的新记忆",
+            "version": 1,
+            "created_at": datetime.now(UTC).isoformat(),
+        }
+        # sqlite3.Connection.commit is a read-only C-level slot (cannot be
+        # monkeypatched), so observe the documented `in_transaction` property
+        # instead via a progress handler installed right after connect.
+        # production code's own `set_progress_handler(...)` call (right
+        # after its commit, at the start of the ranking phase) replaces ours,
+        # so every sample collected here is from the memory-sync window.
+        samples: list[bool] = []
+        real_connect = sqlite3.connect
+
+        def connect_and_watch(*args: object, **kwargs: object) -> sqlite3.Connection:
+            conn = real_connect(*args, **kwargs)  # type: ignore[arg-type]
+
+            def sample() -> int:
+                samples.append(conn.in_transaction)
+                return 0
+
+            conn.set_progress_handler(sample, 1)
+            return conn
+
+        with patch("inner_loop_fts.sqlite3.connect", side_effect=connect_and_watch):
+            curator.recall_index.search(
+                "需要被同步进索引的新记忆", [memory], as_of=datetime.now(UTC).isoformat()
+            )
+        # A write did happen (memory sync), and by the time our handler was
+        # replaced (start of the read-heavy ranking phase) it was already
+        # committed. Previously nothing committed until the very end, so the
+        # last observed state there would still be an open transaction.
+        self.assertIn(True, samples)
+        self.assertFalse(samples[-1], samples[-10:])
+
+    def test_initial_full_rebuild_commits_in_batches_not_one_giant_transaction(self) -> None:
+        for number in range(600):
+            self.store.append("thought", {"text": f"历史念头 {number}"}, source="test")
+        samples: list[bool] = []
+        real_connect = sqlite3.connect
+
+        def connect_and_watch(*args: object, **kwargs: object) -> sqlite3.Connection:
+            conn = real_connect(*args, **kwargs)  # type: ignore[arg-type]
+
+            def sample() -> int:
+                samples.append(conn.in_transaction)
+                return 0
+
+            conn.set_progress_handler(sample, 1)
+            return conn
+
+        with patch("inner_loop_fts.sqlite3.connect", side_effect=connect_and_watch):
+            Curiosity(self.store)  # __init__ -> RecallIndex.__init__ -> sync(full=True)
+        # Count True->False edges: each one is a completed commit. Old
+        # behavior held one open transaction for the whole historical
+        # rebuild (edges<=1, only the final with-block commit); batching
+        # every CURSOR_COMMIT_BATCH rows produces several, independent of
+        # how large the ledger is (600 rows / 256-row batches -> 3 here).
+        edges = sum(1 for a, b in zip(samples, samples[1:], strict=False) if a and not b)
+        self.assertGreater(edges, 1)
 
 
 if __name__ == "__main__":

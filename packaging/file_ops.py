@@ -9,16 +9,16 @@ external directory moves/writers and process crashes require a stronger runtime.
 
 from __future__ import annotations
 
-from collections.abc import Generator
-from contextlib import ExitStack, contextmanager
 import fnmatch
 import os
-from pathlib import Path
 import secrets
 import stat
+import unicodedata
+from collections.abc import Generator
+from contextlib import ExitStack, contextmanager
+from pathlib import Path
 from threading import RLock
 from typing import Any, NamedTuple
-import unicodedata
 
 
 def self_evaluate() -> dict[str, Any]:
@@ -114,14 +114,16 @@ class FileOps:
                 current = current / part
                 try:
                     next_fd = os.open(part, flags, dir_fd=fd)
-                except FileNotFoundError:
+                except FileNotFoundError as exc:
                     if not create:
                         raise
                     if self.allowed_roots is not None and not any(
                         current != root and current.is_relative_to(root)
                         for root in self.allowed_roots
                     ):
-                        raise PermissionError(f"allowed root or ancestor is missing: {current}")
+                        raise PermissionError(
+                            f"allowed root or ancestor is missing: {current}"
+                        ) from exc
                     try:
                         os.mkdir(part, dir_fd=fd)
                         if created is not None:
@@ -202,8 +204,14 @@ class FileOps:
                 "end_line": stop,
             }
 
-    def write_file(self, path: str, content: str) -> dict[str, Any]:
-        """Atomically replace one file, creating missing parent directories."""
+    def write_file(self, path: str, content: str, *, mode: int | None = None) -> dict[str, Any]:
+        """Atomically replace one file, creating missing parent directories.
+
+        A brand-new file is owner-only (0600): this API also writes credential-
+        and key-shaped content, and a world-readable default leaked it to every
+        other local user. An existing file keeps its own mode unless ``mode`` is
+        given explicitly.
+        """
         data = content.encode("utf-8")
         with self._lock:
             target = self._path(path)
@@ -211,11 +219,11 @@ class FileOps:
                 try:
                     info = os.stat(target.name, dir_fd=fd, follow_symlinks=False)
                 except FileNotFoundError:
-                    mode = 0o644
+                    new_mode = 0o600 if mode is None else mode
                 else:
                     self._regular(info, target)
-                    mode = stat.S_IMODE(info.st_mode)
-                staged = self._stage(fd, data, mode)
+                    new_mode = stat.S_IMODE(info.st_mode) if mode is None else mode
+                staged = self._stage(fd, data, new_mode)
                 try:
                     os.replace(staged, target.name, src_dir_fd=fd, dst_dir_fd=fd)
                 finally:

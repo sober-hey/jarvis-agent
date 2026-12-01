@@ -1,10 +1,11 @@
 """Isolated acceptance tests; never writes existing project files."""
 
 import importlib.util
+import os
 import sys
 import unittest
-import os
 from pathlib import Path
+from unittest.mock import patch
 
 SOURCE = Path(__file__).with_name("shell_executor.py")
 
@@ -47,6 +48,62 @@ class ShellExecutorTests(unittest.TestCase):
         result = executor.execute("sudo echo no")
         self.assertEqual(result["exit_code"], -1)
         self.assertEqual(result["stderr"], "requires sudo")
+
+    def test_output_truncated_when_exceeding_cap(self):
+        # K1: runaway subprocess output must not OOM the parent; capture is
+        # capped at _MAX_OUTPUT and a truncation marker is appended.
+        import tempfile
+        # Use the jarvis repo root (already in allowed_roots) as cwd.
+        allowed_cwd = SOURCE.parent.parent
+        executor = self.executor(allowed_roots=[allowed_cwd])
+        with tempfile.NamedTemporaryFile(
+            suffix=".py", dir=str(allowed_cwd), delete=False, mode="w"
+        ) as script_file:
+            script_file.write("import sys; sys.stdout.write('X' * 200_000)\n")
+            script_path = script_file.name
+        try:
+            result = executor.execute(
+                f'python3 {Path(script_path).name}',
+                cwd=str(allowed_cwd),
+                timeout=5,
+            )
+        finally:
+            Path(script_path).unlink(missing_ok=True)
+        self.assertEqual(result["exit_code"], 0, result)
+        self.assertLessEqual(len(result["stdout"]), 65536 + len("\n[output truncated]"))
+        self.assertIn("[output truncated]", result["stdout"])
+        # First characters of the output are preserved (head, not just tail).
+        self.assertEqual(result["stdout"][:100], "X" * 100)
+
+    def test_output_truncation_keeps_the_tail_where_failures_report(self):
+        # Regression: _cap used to keep the head only, so a command that
+        # printed megabytes lost its final line — exactly where a failing
+        # command puts its summary. tool_router then cut "first and last"
+        # out of an already head-only string and believed it kept the tail.
+        import tempfile
+        allowed_cwd = SOURCE.parent.parent
+        executor = self.executor(allowed_roots=[allowed_cwd])
+        with tempfile.NamedTemporaryFile(
+            suffix=".py", dir=str(allowed_cwd), delete=False, mode="w"
+        ) as script_file:
+            script_file.write(
+                "import sys; sys.stdout.write('X' * 200_000 + '\\nTAIL-MARKER\\n')\n"
+            )
+            script_path = script_file.name
+        try:
+            result = executor.execute(
+                f'python3 {Path(script_path).name}',
+                cwd=str(allowed_cwd),
+                timeout=5,
+            )
+        finally:
+            Path(script_path).unlink(missing_ok=True)
+        self.assertEqual(result["exit_code"], 0, result)
+        stdout = result["stdout"]
+        self.assertLessEqual(len(stdout), 65536 + len("\n[output truncated]"), len(stdout))
+        self.assertIn("[output truncated]", stdout)
+        self.assertEqual(stdout[:100], "X" * 100)
+        self.assertTrue(stdout.endswith("TAIL-MARKER\n"), stdout[-80:])
 
     def test_sandbox_only_allowed_host_writes(self):
         import shlex
@@ -96,7 +153,6 @@ class ShellExecutorTests(unittest.TestCase):
             self.assertEqual(outside.read_text(), "original")
 
     def test_pip_installs_offline_wheel_in_temporary_venv(self):
-        import shlex
         import subprocess
         import tempfile
         import venv
@@ -173,6 +229,154 @@ class ShellExecutorTests(unittest.TestCase):
         )
         self.assertEqual(self.executor(allowed_roots=[]).execute("echo denied")["exit_code"], -1)
 
+    def test_execute_strips_ambient_credentials_but_keeps_base_allowlist(self):
+        executor = self.executor()
+        with patch.dict(
+            os.environ,
+            {
+                "FAKE_SHELL_API_KEY": "fake-secret-value-123456",
+                "UNLISTED_HARMLESS_VAR": "should-not-leak-either",
+            },
+        ):
+            result = executor.execute("env")
+        self.assertEqual(result["exit_code"], 0, result)
+        self.assertNotIn("FAKE_SHELL_API_KEY", result["stdout"])
+        self.assertNotIn("fake-secret-value-123456", result["stdout"])
+        self.assertNotIn("UNLISTED_HARMLESS_VAR", result["stdout"])
+        self.assertIn("PATH=", result["stdout"])
+
+    def test_pip_install_env_is_scrubbed_of_ambient_credentials(self):
+        import subprocess
+
+        executor = self.executor()
+        captured = []
+        original_popen = subprocess.Popen
+
+        def spy(*args, **kwargs):
+            captured.append(kwargs.get("env"))
+            return original_popen(*args, **kwargs)
+
+        with (
+            patch("subprocess.Popen", side_effect=spy),
+            patch.dict(os.environ, {"FAKE_PIP_API_TOKEN": "fake-secret-value-abcdef"}),
+        ):
+            result = executor.pip_install(
+                "not-a-real-package-xyz", venv_python="/definitely/nonexistent/python-probe"
+            )
+        self.assertFalse(result["success"], result)
+        self.assertFalse(result["launched"], result)
+        self.assertTrue(captured)
+        for env in captured:
+            self.assertIsNotNone(env)
+            self.assertNotIn("FAKE_PIP_API_TOKEN", env)
+            self.assertIn("PATH", env)
+
+    def test_launched_field_distinguishes_rejection_timeout_and_completion(self):
+        import shlex
+
+        executor = self.executor(default_timeout=1)
+        rejected = executor.execute("sudo echo no")
+        self.assertFalse(rejected["launched"], rejected)
+        self.assertEqual(rejected["exit_code"], -1)
+        empty = executor.execute("   ")
+        self.assertFalse(empty["launched"], empty)
+        missing = executor.execute("missing-shell-executor-test-command")
+        self.assertFalse(missing["launched"], missing)
+        completed = executor.execute("echo hi")
+        self.assertTrue(completed["launched"], completed)
+        self.assertEqual(completed["exit_code"], 0)
+        timeout = executor.execute(
+            shlex.join([sys.executable, "-c", "import time; time.sleep(4)"])
+        )
+        self.assertTrue(timeout["launched"], timeout)
+        self.assertEqual(timeout["exit_code"], -1)
+
+    def test_rejected_by_marker_is_set_only_for_an_actual_check_safety_rejection(self):
+        # TASK-007: only a genuine check_safety rejection may be reported as
+        # a security denial downstream; every other launched=False cause
+        # (missing binary here) must NOT carry the rejected_by marker.
+        executor = self.executor()
+        rejected = executor.execute("sudo echo no")
+        self.assertFalse(rejected["launched"], rejected)
+        self.assertEqual(rejected.get("rejected_by"), "check_safety", rejected)
+        missing = executor.execute("missing-shell-executor-test-command")
+        self.assertFalse(missing["launched"], missing)
+        self.assertNotIn("rejected_by", missing)
+        rejected_sandboxed = executor.execute_sandboxed("sudo echo no")
+        self.assertEqual(rejected_sandboxed.get("rejected_by"), "check_safety", rejected_sandboxed)
+
+    def test_timed_out_field_is_set_only_on_an_actual_timeout(self):
+        import shlex
+
+        executor = self.executor(default_timeout=1)
+        timeout = executor.execute(
+            shlex.join([sys.executable, "-c", "import time; time.sleep(4)"])
+        )
+        self.assertTrue(timeout.get("timed_out"), timeout)
+        completed = executor.execute("echo hi")
+        self.assertNotIn("timed_out", completed)
+        missing = executor.execute("missing-shell-executor-test-command")
+        self.assertNotIn("timed_out", missing)
+
+    def test_run_marks_launched_true_for_a_post_exec_oserror(self):
+        # NIT: an OSError raised after Popen succeeded (e.g. a communicate()-stage
+        # I/O failure) means the child may have had a side effect, unlike the two
+        # pre-exec failures. The implementation uses Popen directly, so the fault
+        # is injected on communicate() rather than on subprocess.run.
+        executor = self.executor()
+
+        class _BrokenProcess:
+            pid = 0
+            returncode = -1
+
+            def communicate(self, *args, **kwargs):
+                raise OSError("simulated post-exec failure")
+
+        with patch("subprocess.Popen", return_value=_BrokenProcess()):
+            result = executor.execute("echo hi")
+        self.assertTrue(result["launched"], result)
+        self.assertEqual(result["exit_code"], -1)
+
+    def test_pip_install_result_carries_exit_code_when_something_ran(self):
+        # TASK-006 (MAJOR): InstallResult must carry exit_code so the router
+        # can tell a timed-out/signal-killed install (unknown outcome) apart
+        # from a clean failure, instead of collapsing both into "failed".
+        executor = self.executor()
+        probe_ok = {
+            "stdout": "1\n",
+            "stderr": "",
+            "exit_code": 0,
+            "duration_ms": 0.0,
+            "launched": True,
+        }
+        timed_out = {
+            "stdout": "",
+            "stderr": "timeout",
+            "exit_code": -1,
+            "duration_ms": 0.0,
+            "launched": True,
+            "timed_out": True,
+        }
+        with patch.object(executor, "_run", side_effect=[probe_ok, timed_out]):
+            result = executor.pip_install("whatever-package")
+        self.assertFalse(result["success"], result)
+        self.assertTrue(result["launched"], result)
+        self.assertEqual(result["exit_code"], -1, result)
+
+    def test_pip_install_probe_failure_also_carries_exit_code(self):
+        executor = self.executor()
+        probe_not_a_venv = {
+            "stdout": "0\n",
+            "stderr": "",
+            "exit_code": 0,
+            "duration_ms": 0.0,
+            "launched": True,
+        }
+        with patch.object(executor, "_run", side_effect=[probe_not_a_venv]):
+            result = executor.pip_install("whatever-package")
+        self.assertFalse(result["success"], result)
+        self.assertEqual(result["exit_code"], 0, result)
+
     def test_sandbox_file_grant_and_read_only_network(self):
         import shlex
         import tempfile
@@ -232,11 +436,19 @@ class ShellExecutorTests(unittest.TestCase):
         from unittest.mock import patch
 
         executor = self.executor()
-        module = sys.modules.get(executor.__class__.__module__)
         # Method globals identify this isolated import without patching product files.
+        # 注入一个「本平台没有沙箱后端」的替身：沙箱不可用时必须 fail-closed 拒绝执行。
         with patch.dict(
             executor.execute_sandboxed.__globals__,
             sys=type("Platform", (), {"platform": "linux"})(),
+            sandbox_backend=type(
+                "NoBackend",
+                (),
+                {
+                    "available": staticmethod(lambda: False),
+                    "name": staticmethod(lambda: "none"),
+                },
+            ),
         ):
             unavailable = executor.execute_sandboxed("echo must-not-run")
         self.assertEqual(unavailable["exit_code"], -1)
@@ -265,10 +477,10 @@ class ShellExecutorTests(unittest.TestCase):
 
 class SelfEvaluationTests(unittest.TestCase):
     def test_module_hook_is_offline_and_describes_real_limits(self):
-        import builtins
         from contextlib import ExitStack
         from datetime import UTC, datetime, timedelta
         from unittest.mock import patch
+
         import shell_executor as module
 
         hook = getattr(module, "self_evaluate", None)

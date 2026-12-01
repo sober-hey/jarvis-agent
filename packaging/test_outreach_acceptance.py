@@ -118,6 +118,22 @@ class LocalOutreachAcceptance(unittest.TestCase):
     def presence(self, online: bool) -> None:
         # This is the actual persisted presence input read by Wiring.sir_online,
         # not a replacement of the decision function or accelerated wall clock.
+        self._online = online
+        self._write_presence(online)
+
+    def heartbeat(self) -> None:
+        """Re-assert the still-open browser connection between steps.
+
+        Wiring.sir_online() only trusts a seen_at newer than 30 *real* seconds,
+        while this scenario walks a synthetic clock across hours. On a slow
+        machine the wall clock of a whole test can exceed that window, which
+        would drop presence mid-run for reasons unrelated to the behaviour under
+        test; a live SSE client would have refreshed it the whole time.
+        """
+        if getattr(self, "_online", False):
+            self._write_presence(True)
+
+    def _write_presence(self, online: bool) -> None:
         with closing(sqlite3.connect(self.root / "web-presence.db")) as db, db:
             db.execute(
                 "CREATE TABLE IF NOT EXISTS presence(singleton INTEGER PRIMARY KEY,seen_at REAL)"
@@ -191,8 +207,12 @@ class LocalOutreachAcceptance(unittest.TestCase):
         self.acceptance["model_inputs"] = self.calls
 
     def test_inner_intent_quiet_boundary_and_restart(self) -> None:
+        # high on purpose: this test covers quiet-hours deferral across a restart.
+        # A low/normal thought produced at midnight is stale by 07:30 and now
+        # expires instead of being delivered (see outreach.INTENT_TTL and
+        # test_local_time_freshness), which would make the release unobservable.
         self.now = self.at(0).timestamp()
-        self.produce()
+        self.produce("high")
         self.wiring.dispatch()
         self.snapshot("midnight_queued_without_render", 0, 0)
         self.now = self.at(7, 29, second=59).timestamp()
@@ -209,18 +229,24 @@ class LocalOutreachAcceptance(unittest.TestCase):
         self.snapshot("restart_no_duplicate_or_regeneration", 1, 1)
 
     def test_rolling_hour_limit_through_mind_and_timeline(self) -> None:
+        # The intent held back for a full rolling hour is necessarily older than
+        # 60 minutes, so it cannot be low any more: low expires (INTENT_TTL).
+        # Two normal intents keep the budget-release behavior under test.
         self.now = self.at(11, 55).timestamp()
         self.presence(True)
-        for urgency in ("high", "normal", "low"):
+        for urgency in ("high", "normal", "normal"):
             self.produce(urgency)
         self.now = self.at(12).timestamp()
+        self.heartbeat()
         self.wiring.dispatch()
         self.snapshot("two_per_rolling_hour_including_high", 2, 2)
         self.now = self.at(12, 59, second=59).timestamp()
         self.wiring = self.reopen()
+        self.heartbeat()
         self.wiring.dispatch()
         self.snapshot("one_second_before_hour_no_render", 2, 2)
         self.now = self.at(13).timestamp()
+        self.heartbeat()
         self.wiring.dispatch()
         self.snapshot("exact_hour_releases_remaining_intent", 3, 3)
 
@@ -231,16 +257,20 @@ class LocalOutreachAcceptance(unittest.TestCase):
             self.produce("high")
         for hour, count in ((8, 2), (10, 4), (12, 6), (14, 8)):
             self.now = self.at(hour).timestamp()
+            self.heartbeat()
             self.wiring.dispatch()
             self.snapshot(f"daily_budget_{count}", count, count)
         self.now = self.at(23, 59, second=59).timestamp()
         self.wiring = self.reopen()
+        self.heartbeat()
         self.wiring.dispatch()
         self.snapshot("ninth_deferred_for_full_cst_day", 8, 8)
         self.now = self.at(7, 29, day=19, second=59).timestamp()
+        self.heartbeat()
         self.wiring.dispatch()
         self.snapshot("next_day_still_obeys_quiet_hours", 8, 8)
         self.now = self.at(7, 30, day=19).timestamp()
+        self.heartbeat()
         self.wiring.dispatch()
         self.snapshot("next_day_07_30_releases_ninth", 9, 9)
 
@@ -265,6 +295,7 @@ class LocalOutreachAcceptance(unittest.TestCase):
             )
         )
         self.presence(True)
+        self.heartbeat()
         self.wiring.dispatch()
         self.snapshot("online_releases_remaining_two", 4, 4)
         self.now = self.at(1, day=19).timestamp()

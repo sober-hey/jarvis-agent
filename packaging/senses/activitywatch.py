@@ -19,7 +19,7 @@ from .base import (
 
 def self_evaluate() -> dict[str, object]:
     """Describe foreground-event semantics without opening the ActivityWatch DB."""
-    from datetime import UTC
+    from datetime import UTC, datetime
 
     return {
         "module": "senses.activitywatch",

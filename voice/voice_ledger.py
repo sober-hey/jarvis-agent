@@ -282,6 +282,127 @@ class VoiceLedger:
             refs=list(dict.fromkeys(refs)),
         )
 
+    def record_duplex_turn(
+        self,
+        turn_id: str,
+        *,
+        device_id: str,
+        user_text: str,
+        assistant_text: str,
+        run_id: str,
+        first_audio_ms: float,
+        origin: str = "jarvis",
+        interrupted: bool = False,
+        played_audio_ms: float = 0.0,
+        timestamp: str | None = None,
+    ) -> Record:
+        """One full-duplex turn. ``origin=foreground`` is model chatter and never memory."""
+        _text(turn_id, "turn_id", maximum=200)
+        _text(device_id, "device_id", maximum=200)
+        _text(user_text, "user_text")
+        if assistant_text:
+            _text(assistant_text, "assistant_text")
+        if run_id:
+            _text(run_id, "run_id", maximum=256)
+        _number(first_audio_ms, "first_audio_ms")
+        _number(played_audio_ms, "played_audio_ms")
+        if origin not in {"jarvis", "foreground"}:
+            raise ValueError("origin must be jarvis or foreground")
+        return self.store.append(
+            "voice_duplex_turn",
+            {
+                "turn_id": turn_id,
+                "event": "turn",
+                "device_id": device_id,
+                "user_text": user_text,
+                "assistant_text": assistant_text,
+                "run_id": run_id or None,
+                "first_audio_ms": first_audio_ms,
+                "interrupted": bool(interrupted),
+                "played_audio_ms": played_audio_ms,
+                "origin": origin,
+                "timestamp": _timestamp(timestamp),
+            },
+            source=device_id,
+        )
+
+    def record_duplex_session(
+        self,
+        session_id: str,
+        *,
+        provider: str,
+        device_id: str,
+        started_at: str,
+        ended_at: str,
+        duration_ms: float,
+        reason: str,
+        origin: str = "jarvis",
+    ) -> Record:
+        _text(session_id, "session_id", maximum=256)
+        _text(provider, "provider", maximum=64)
+        _text(device_id, "device_id", maximum=200)
+        _text(reason, "reason", maximum=200)
+        _number(duration_ms, "duration_ms")
+        if origin not in {"jarvis", "foreground"}:
+            raise ValueError("origin must be jarvis or foreground")
+        return self.store.append(
+            "voice_duplex_session",
+            {
+                "session_id": session_id,
+                "event": "session",
+                "provider": provider,
+                "device_id": device_id,
+                "started_at": _timestamp(started_at),
+                "ended_at": _timestamp(ended_at),
+                "duration_ms": duration_ms,
+                "reason": reason,
+                "origin": origin,
+            },
+            source=device_id,
+        )
+
+    def record_duplex_cost(
+        self,
+        session_id: str,
+        *,
+        seconds: float,
+        amount: float,
+        currency: str = "CNY",
+    ) -> Record:
+        _text(session_id, "session_id", maximum=256)
+        _text(currency, "currency", maximum=8)
+        _number(seconds, "seconds")
+        _number(amount, "amount")
+        return self.store.append(
+            "voice_duplex_cost",
+            {
+                "session_id": session_id,
+                "event": "cost",
+                "seconds": seconds,
+                "amount": amount,
+                "currency": currency,
+                "timestamp": _timestamp(None),
+            },
+            source="jarvis",
+        )
+
+    def duplex_month_spend(self, month: str | None = None) -> dict[str, Any]:
+        """Sum this month's duplex cost entries; month is YYYY-MM (UTC)."""
+        prefix = month or datetime.now(UTC).strftime("%Y-%m")
+        _text(prefix, "month", maximum=7)
+        with self.store.connection() as db:
+            row = db.execute(
+                "SELECT COUNT(*) AS count, COALESCE(SUM(CAST(json_extract(payload,'$.amount') AS REAL)), 0) AS amount "
+                "FROM entries WHERE category='voice_duplex_cost' AND json_extract(payload,'$.timestamp') LIKE ?",
+                (prefix + "%",),
+            ).fetchone()
+        return {
+            "month": prefix,
+            "count": int(row["count"]),
+            "amount": float(row["amount"]),
+            "currency": "CNY",
+        }
+
     def _entry(self, entry_id: str) -> Record | None:
         _text(entry_id, "entry_id")
         with self.store.connection() as db:

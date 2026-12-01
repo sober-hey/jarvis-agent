@@ -10,6 +10,7 @@ import shlex
 import shutil
 import sqlite3
 import sys
+from datetime import UTC
 from pathlib import Path
 from typing import Literal, TypedDict
 
@@ -231,7 +232,7 @@ def collect_environment() -> dict[str, JSONValue]:
 
 def self_evaluate() -> dict[str, object]:
     """Exercise pure classification policy; do not collect the host environment."""
-    from datetime import datetime, timezone
+    from datetime import datetime
 
     release = parse_os_release('ID=alinux\nVERSION_ID="4.0.6"\nBUILD_ID="$HOME"\n')
     target = classify_environment("Linux", "x86_64", release, synthetic=True)
@@ -259,7 +260,7 @@ def self_evaluate() -> dict[str, object]:
         "improvement_directions": [
             "If Linux packaging validation is approved, consume collect_environment in an explicit release/preproduction check, not cognition or daemon ticks."
         ],
-        "last_evaluated_at": datetime.now(timezone.utc).isoformat(),
+        "last_evaluated_at": datetime.now(UTC).isoformat(),
         "runtime_wiring": "pending",
         "production_ready": False,
         "checks": checks,

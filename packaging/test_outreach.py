@@ -6,7 +6,7 @@ import importlib.util
 import sqlite3
 import tempfile
 import unittest
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
@@ -517,18 +517,465 @@ class OutreachTests(unittest.TestCase):
                     with self.assertRaisesRegex(sqlite3.DatabaseError, "append-only"):
                         db.execute(operation)
 
+    # --- TASK-001/002: iMessage fail-closed, stage-before-send, crash recovery ---
+
+    def test_imessage_unconfigured_by_default_and_fails_closed(self) -> None:
+        # No placeholder phone number ever counts as configured.
+        self.assertIsNone(outreach.IMESSAGE_SIR)
+        self.assertFalse(outreach.imessage_configured())
+
+    def test_imessage_configured_requires_valid_recipient_and_existing_script(self) -> None:
+        from unittest.mock import patch
+
+        with patch("outreach.IMESSAGE_SIR", None):
+            self.assertFalse(outreach.imessage_configured())
+        with (
+            patch("outreach.IMESSAGE_SIR", "not-a-number"),
+            patch("outreach.IM_SEND_SCRIPT", Path(__file__)),
+        ):
+            self.assertFalse(outreach.imessage_configured())
+        with (
+            patch("outreach.IMESSAGE_SIR", "+10000000000"),
+            patch("outreach.IM_SEND_SCRIPT", self.root / "missing-script.py"),
+        ):
+            self.assertFalse(outreach.imessage_configured())
+        with (
+            patch("outreach.IMESSAGE_SIR", "+10000000000"),
+            patch("outreach.IM_SEND_SCRIPT", Path(__file__)),
+        ):
+            self.assertTrue(outreach.imessage_configured())
+
+    def test_sending_marker_is_committed_and_lock_released_before_external_send(self) -> None:
+        """TASK-002: no SQLite write transaction may be held during the call."""
+        queue = self.queue()
+        probed: list[bool] = []
+
+        class ProbeAdapter:
+            def deliver(self, delivery: outreach_types.Delivery, data_root: Path) -> None:
+                # If the main connection still held BEGIN IMMEDIATE, a second,
+                # independent connection's BEGIN IMMEDIATE would time out here.
+                with sqlite3.connect(queue.db_path, timeout=0.2) as probe_db:
+                    probe_db.execute("BEGIN IMMEDIATE")
+                    probe_db.rollback()
+                probed.append(True)
+
+        queue.imessage_adapter = ProbeAdapter()
+        queue.enqueue(
+            "高优先级演示消息", reason="演示", urgency="high", channel="imessage", now=at(10)
+        )
+        sent = queue.dispatch_due(at(10))
+        self.assertEqual(probed, [True], "external send must run with no write lock held")
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0].channel, "imessage")
+
+    def test_imessage_script_failure_is_never_recorded_as_sent(self) -> None:
+        queue = self.queue()
+
+        class FailingAdapter:
+            def deliver(self, delivery: outreach_types.Delivery, data_root: Path) -> None:
+                raise outreach.DeliveryFailed("imessage_script_reported_failure")
+
+        queue.imessage_adapter = FailingAdapter()
+        message_id = queue.enqueue(
+            "高优先级演示消息", reason="演示", urgency="high", channel="imessage", now=at(10)
+        )
+        sent = queue.dispatch_due(at(10))
+        # Never "sent" over iMessage -- but high urgency still gets a web
+        # fallback so the failure is not silently dropped (see
+        # test_high_imessage_failure_falls_back_to_visible_web_delivery).
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0].channel, "web")
+        self.assertEqual(queue.get(message_id).status, "failed")
+        self.assertEqual(queue.dispatch_due(at(11)), [], "a failed send must never be retried")
+
+    def test_imessage_timeout_is_unknown_not_sent_or_failed_and_never_retried(self) -> None:
+        queue = self.queue()
+
+        class TimingOutAdapter:
+            def deliver(self, delivery: outreach_types.Delivery, data_root: Path) -> None:
+                raise outreach.DeliveryUnknown("imessage_send_timeout")
+
+        queue.imessage_adapter = TimingOutAdapter()
+        message_id = queue.enqueue(
+            "高优先级演示消息", reason="演示", urgency="high", channel="imessage", now=at(10)
+        )
+        sent = queue.dispatch_due(at(10))
+        # Never "sent" over iMessage -- but high urgency still gets a visible
+        # web record so "may already be delivered" is never invisible (see
+        # test_high_imessage_unknown_also_gets_a_visible_web_record_not_a_resend).
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0].channel, "web")
+        self.assertEqual(queue.get(message_id).status, "unknown")
+        self.assertEqual(queue.dispatch_due(at(11)), [], "an unknown outcome must never be resent")
+
+
+    def test_crash_leftover_sending_becomes_unknown_and_is_never_resent(self) -> None:
+        queue = self.queue()
+        message_id = queue.enqueue(
+            "高优先级演示消息", reason="演示", urgency="high", channel="imessage", now=at(10)
+        )
+        message = queue.get(message_id)
+        with queue._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            staged = queue._stage_imessage_send(db, [message], at(10), "single")
+        self.assertIsNotNone(staged)
+        self.assertEqual(queue.get(message_id).status, "sending")
+        # The process "crashes" here: finalize never runs for this attempt.
+        calls: list[str] = []
+
+        class ShouldNeverSend:
+            def deliver(self, delivery: outreach_types.Delivery, data_root: Path) -> None:
+                calls.append(delivery.key)
+
+        queue.imessage_adapter = ShouldNeverSend()
+        later = at(10) + outreach.STALE_SENDING_AFTER + timedelta(seconds=1)
+        sent = queue.dispatch_due(later)
+        self.assertEqual(calls, [], "a stale sending marker must never be resent")
+        self.assertEqual(sent, [])
+        self.assertEqual(queue.get(message_id).status, "unknown")
+
+    def test_emergency_imessage_also_stages_before_sending(self) -> None:
+        """enqueue()'s immediate emergency path must use the same state machine."""
+        queue = self.queue()
+        probed: list[bool] = []
+
+        class ProbeAdapter:
+            def deliver(self, delivery: outreach_types.Delivery, data_root: Path) -> None:
+                with sqlite3.connect(queue.db_path, timeout=0.2) as probe_db:
+                    probe_db.execute("BEGIN IMMEDIATE")
+                    probe_db.rollback()
+                probed.append(True)
+
+        queue.imessage_adapter = ProbeAdapter()
+        state = outreach.SirState(imessage_available=True, voice_available=False)
+        message_id = queue.enqueue(
+            "紧急演示消息",
+            reason="演示紧急",
+            urgency="emergency",
+            channel="auto",
+            state=state,
+            now=at(1),
+        )
+        self.assertEqual(probed, [True])
+        self.assertEqual(queue.get(message_id).status, "sent")
+
+    # --- Independent review of d4dd0878: dedupe window + web fallback ---
+
+    def test_dedupe_blocks_second_enqueue_while_imessage_still_sending(self) -> None:
+        """Three-stage delivery opens a ~120-150s window where the first
+        attempt is 'sending', not yet terminal; a second enqueue reusing the
+        same dedupe_key during that window (e.g. a health sentinel on its
+        normal cadence) must still be judged a duplicate.
+        """
+        queue = self.queue()
+        message_id = queue.enqueue(
+            "健康哨兵一", reason="哨兵", dedupe_key="sentinel", now=at(10)
+        )
+        message = queue.get(message_id)
+        with queue._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            staged = queue._stage_imessage_send(db, [message], at(10), "single")
+        self.assertIsNotNone(staged)
+        self.assertEqual(queue.get(message_id).status, "sending")
+        duplicate = queue.enqueue(
+            "健康哨兵二", reason="哨兵", dedupe_key="sentinel", now=at(10, 1)
+        )
+        self.assertEqual(queue.get(duplicate).status, "suppressed")
+        calls: list[str] = []
+
+        class ShouldNeverSend:
+            def deliver(self, delivery: outreach_types.Delivery, data_root: Path) -> None:
+                calls.append(delivery.key)
+
+        queue.imessage_adapter = ShouldNeverSend()
+        self.assertEqual(queue.dispatch_due(at(10, 1)), [], "suppressed duplicate never dispatches")
+        self.assertEqual(calls, [], "a second send must never reach the adapter")
+
+    def test_dedupe_blocks_second_enqueue_while_first_outcome_is_unknown(self) -> None:
+        """A timeout/unparseable response means the external side effect may
+        already have happened; dedupe must treat 'unknown' like 'sent'
+        (windowed), never let a second enqueue through unsuppressed.
+        """
+        queue = self.queue()
+
+        class TimingOutAdapter:
+            def deliver(self, delivery: outreach_types.Delivery, data_root: Path) -> None:
+                raise outreach.DeliveryUnknown("imessage_send_timeout")
+
+        queue.imessage_adapter = TimingOutAdapter()
+        first = queue.enqueue(
+            "健康哨兵一",
+            reason="哨兵",
+            urgency="high",
+            channel="imessage",
+            dedupe_key="sentinel",
+            now=at(10),
+        )
+        queue.dispatch_due(at(10))
+        self.assertEqual(queue.get(first).status, "unknown")
+        duplicate = queue.enqueue(
+            "健康哨兵二",
+            reason="哨兵",
+            urgency="high",
+            channel="imessage",
+            dedupe_key="sentinel",
+            now=at(10, 1),
+        )
+        self.assertEqual(queue.get(duplicate).status, "suppressed")
+        later = queue.enqueue(
+            "健康哨兵三",
+            reason="哨兵",
+            urgency="high",
+            channel="imessage",
+            dedupe_key="sentinel",
+            now=at(17),
+        )
+        self.assertEqual(queue.get(later).status, "queued", "dedupe window must still expire")
+
+    def test_high_imessage_failure_falls_back_to_visible_web_delivery(self) -> None:
+        """TASK-001/002 review MAJOR: a failed high/emergency iMessage send
+        must not vanish silently. The fallback reuses the model-authored
+        text verbatim -- no new hardcoded sentence -- and is marked only
+        with machine-readable metadata.
+        """
+        queue = self.queue()
+
+        class FailingAdapter:
+            def deliver(self, delivery: outreach_types.Delivery, data_root: Path) -> None:
+                raise outreach.DeliveryFailed("imessage_script_reported_failure")
+
+        queue.imessage_adapter = FailingAdapter()
+        message_id = queue.enqueue(
+            "高优先级演示消息", reason="演示", urgency="high", channel="imessage", now=at(10)
+        )
+        sent = queue.dispatch_due(at(10))
+        self.assertEqual(queue.get(message_id).status, "failed")
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0].channel, "web")
+        self.assertEqual(sent[0].text, "高优先级演示消息")
+        web_events = queue.web_events()
+        self.assertEqual(len(web_events), 1)
+        self.assertEqual(web_events[0].key, sent[0].key)
+        metadata = queue.delivery_metadata(sent[0].key)
+        self.assertEqual(metadata, {"imessage_fallback": True, "imessage_outcome": "failed"})
+        # Never a second iMessage attempt.
+        self.assertEqual(queue.dispatch_due(at(11)), [])
+
+    def test_high_imessage_unknown_also_gets_a_visible_web_record_not_a_resend(self) -> None:
+        queue = self.queue()
+
+        class TimingOutAdapter:
+            def deliver(self, delivery: outreach_types.Delivery, data_root: Path) -> None:
+                raise outreach.DeliveryUnknown("imessage_send_timeout")
+
+        queue.imessage_adapter = TimingOutAdapter()
+        message_id = queue.enqueue(
+            "高优先级演示消息", reason="演示", urgency="high", channel="imessage", now=at(10)
+        )
+        sent = queue.dispatch_due(at(10))
+        self.assertEqual(queue.get(message_id).status, "unknown")
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0].channel, "web")
+        metadata = queue.delivery_metadata(sent[0].key)
+        self.assertEqual(metadata["imessage_outcome"], "unknown")
+        calls: list[str] = []
+
+        class ShouldNeverSendAgain:
+            def deliver(self, delivery: outreach_types.Delivery, data_root: Path) -> None:
+                calls.append(delivery.key)
+
+        queue.imessage_adapter = ShouldNeverSendAgain()
+        self.assertEqual(queue.dispatch_due(at(11)), [])
+        self.assertEqual(calls, [])
+
+    def test_normal_urgency_imessage_failure_gets_no_web_fallback(self) -> None:
+        """The fallback is scoped to high/emergency only (reviewer wording);
+        a normal-urgency explicit imessage channel failing stays silent on
+        the web channel, same as before this fix.
+        """
+        queue = self.queue()
+
+        class FailingAdapter:
+            def deliver(self, delivery: outreach_types.Delivery, data_root: Path) -> None:
+                raise outreach.DeliveryFailed("imessage_script_reported_failure")
+
+        queue.imessage_adapter = FailingAdapter()
+        message_id = queue.enqueue(
+            "普通消息", reason="演示", urgency="normal", channel="imessage", now=at(10)
+        )
+        sent = queue.dispatch_due(at(10))
+        self.assertEqual(sent, [])
+        self.assertEqual(queue.get(message_id).status, "failed")
+        self.assertEqual(queue.web_events(), [])
+
+    def test_crash_leftover_sending_for_high_urgency_also_falls_back_to_web(self) -> None:
+        """The same visibility guarantee applies when a stale 'sending'
+        marker (left by a crashed process) is reconciled to 'unknown' on a
+        later dispatch_due, not only on the inline finalize path.
+        """
+        queue = self.queue()
+        message_id = queue.enqueue(
+            "高优先级演示消息", reason="演示", urgency="high", channel="imessage", now=at(10)
+        )
+        message = queue.get(message_id)
+        with queue._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            staged = queue._stage_imessage_send(db, [message], at(10), "single")
+        self.assertIsNotNone(staged)
+
+        class ShouldNeverSend:
+            def deliver(self, delivery: outreach_types.Delivery, data_root: Path) -> None:
+                raise AssertionError("a stale sending marker must never be resent")
+
+        queue.imessage_adapter = ShouldNeverSend()
+        later = at(10) + outreach.STALE_SENDING_AFTER + timedelta(seconds=1)
+        sent = queue.dispatch_due(later)
+        self.assertEqual(queue.get(message_id).status, "unknown")
+        self.assertEqual(len(sent), 0, "reconciliation itself returns via dispatch_due's own list")
+        web_events = queue.web_events()
+        self.assertEqual(len(web_events), 1)
+        self.assertEqual(web_events[0].channel, "web")
+        self.assertEqual(web_events[0].text, "高优先级演示消息")
+        self.assertEqual(
+            queue.delivery_metadata(web_events[0].key),
+            {"imessage_fallback": True, "imessage_outcome": "unknown"},
+        )
+
+
+class RealIMessageAdapterTests(unittest.TestCase):
+    """Only fake, local test scripts are ever invoked; never osascript or a
+    real phone number. Patched IMESSAGE_SIR is always an obvious placeholder.
+    """
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory(prefix="imessage-adapter-test-", dir=SCRATCH)
+        self.addCleanup(self.temp.cleanup)
+        self.data_root = Path(self.temp.name) / "data"
+        self.script_dir = Path(self.temp.name) / "scripts"
+        self.script_dir.mkdir()
+
+    def _delivery(self) -> outreach_types.Delivery:
+        return outreach.Delivery(
+            0,
+            "delivery-key",
+            at(10).isoformat(),
+            "high",
+            "演示原因",
+            "演示正文",
+            "imessage",
+            "single",
+            ("m1",),
+        )
+
+    def _script(self, name: str, body: str) -> Path:
+        path = self.script_dir / name
+        path.write_text(body, encoding="utf-8")
+        return path
+
+    def test_unconfigured_raises_failed_without_invoking_subprocess(self) -> None:
+        from unittest.mock import patch
+
+        with patch("outreach.IMESSAGE_SIR", None), patch("subprocess.run") as run:
+            with self.assertRaises(outreach.DeliveryFailed):
+                outreach.RealIMessageAdapter().deliver(self._delivery(), self.data_root)
+            run.assert_not_called()
+
+    def test_missing_script_raises_failed_not_sent(self) -> None:
+        from unittest.mock import patch
+
+        missing = self.script_dir / "absent.py"
+        with (
+            patch("outreach.IMESSAGE_SIR", "+10000000000"),
+            patch("outreach.IM_SEND_SCRIPT", missing),
+        ):
+            with self.assertRaises(outreach.DeliveryFailed):
+                outreach.RealIMessageAdapter().deliver(self._delivery(), self.data_root)
+
+    def test_missing_interpreter_raises_failed(self) -> None:
+        from unittest.mock import patch
+
+        script = self._script("ok.py", "import json\nprint(json.dumps({'ok': True}))\n")
+        with (
+            patch("outreach.IMESSAGE_SIR", "+10000000000"),
+            patch("outreach.IM_SEND_SCRIPT", script),
+            patch("outreach.sys.executable", "/nonexistent/interpreter-binary"),
+        ):
+            with self.assertRaises(outreach.DeliveryFailed):
+                outreach.RealIMessageAdapter().deliver(self._delivery(), self.data_root)
+
+    def test_nonzero_exit_raises_failed(self) -> None:
+        from unittest.mock import patch
+
+        script = self._script("fail.py", "import sys\nsys.exit(1)\n")
+        with (
+            patch("outreach.IMESSAGE_SIR", "+10000000000"),
+            patch("outreach.IM_SEND_SCRIPT", script),
+        ):
+            with self.assertRaises(outreach.DeliveryFailed):
+                outreach.RealIMessageAdapter().deliver(self._delivery(), self.data_root)
+
+    def test_explicit_ok_false_raises_failed(self) -> None:
+        from unittest.mock import patch
+
+        script = self._script("notok.py", "import json\nprint(json.dumps({'ok': False}))\n")
+        with (
+            patch("outreach.IMESSAGE_SIR", "+10000000000"),
+            patch("outreach.IM_SEND_SCRIPT", script),
+        ):
+            with self.assertRaises(outreach.DeliveryFailed):
+                outreach.RealIMessageAdapter().deliver(self._delivery(), self.data_root)
+
+    def test_malformed_output_raises_unknown_not_sent_or_failed(self) -> None:
+        from unittest.mock import patch
+
+        script = self._script("garbage.py", "print('not-json-at-all')\n")
+        with (
+            patch("outreach.IMESSAGE_SIR", "+10000000000"),
+            patch("outreach.IM_SEND_SCRIPT", script),
+        ):
+            with self.assertRaises(outreach.DeliveryUnknown):
+                outreach.RealIMessageAdapter().deliver(self._delivery(), self.data_root)
+
+    def test_timeout_raises_unknown_never_sent(self) -> None:
+        from unittest.mock import patch
+
+        script = self._script("slow.py", "import time\ntime.sleep(5)\n")
+        with (
+            patch("outreach.IMESSAGE_SIR", "+10000000000"),
+            patch("outreach.IM_SEND_SCRIPT", script),
+            patch("outreach.IMESSAGE_SEND_TIMEOUT", 0.2),
+        ):
+            with self.assertRaises(outreach.DeliveryUnknown):
+                outreach.RealIMessageAdapter().deliver(self._delivery(), self.data_root)
+
+    def test_confirmed_ok_returns_normally_and_audits_locally(self) -> None:
+        import json
+        from unittest.mock import patch
+
+        script = self._script("ok.py", "import json\nprint(json.dumps({'ok': True}))\n")
+        with (
+            patch("outreach.IMESSAGE_SIR", "+10000000000"),
+            patch("outreach.IM_SEND_SCRIPT", script),
+        ):
+            outreach.RealIMessageAdapter().deliver(self._delivery(), self.data_root)  # no raise
+        lines = (self.data_root / "imessage.log").read_text(encoding="utf-8").strip().splitlines()
+        self.assertEqual(len(lines), 1)
+        record = json.loads(lines[0])
+        self.assertIs(record["ok"], True)
+        self.assertNotIn("+10000000000", json.dumps(record))
+
 
 class SelfEvaluationTests(unittest.TestCase):
     def test_owned_hook_returns_honest_schema_without_private_io(self):
         import importlib
         import json
-        from datetime import datetime, timezone
+        from datetime import datetime
         from unittest.mock import patch
 
         module = importlib.import_module("outreach")
         hook = getattr(module, "self_evaluate", None)
         self.assertTrue(callable(hook), "module-owned self_evaluate is missing")
-        before = datetime.now(timezone.utc)
+        before = datetime.now(UTC)
         with (
             patch("builtins.open", side_effect=AssertionError("private read")),
             patch("pathlib.Path.open", side_effect=AssertionError("private read")),
@@ -558,7 +1005,7 @@ class SelfEvaluationTests(unittest.TestCase):
         evaluated = datetime.fromisoformat(report["last_evaluated_at"])
         self.assertIsNotNone(evaluated.utcoffset())
         self.assertGreaterEqual(evaluated, before)
-        self.assertLessEqual(evaluated, datetime.now(timezone.utc))
+        self.assertLessEqual(evaluated, datetime.now(UTC))
         json.dumps(report)
 
     def test_reports_own_mutable_lists(self):

@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "source": "https://api-docs.deepseek.com/quick_start/pricing; https://docs.anthropic.com/en/docs/about-claude/models; https://platform.openai.com/docs/models; https://ai.google.dev/gemini-api/docs/models; https://help.aliyun.com/zh/model-studio/getting-started/models; https://platform.moonshot.cn/docs/intro; https://platform.minimaxi.com/document/Models; https://open.bigmodel.cn/dev/api#language",
+  "vendors": {
+    "deepseek": {"prefixes": ["deepseek", "deepseek/"], "source": "https://api-docs.deepseek.com/quick_start/pricing"},
+    "anthropic": {"prefixes": ["claude", "anthropic/"], "source": "https://docs.anthropic.com/en/docs/about-claude/models"},
+    "openai": {"prefixes": ["gpt", "codex", "openai/"], "source": "https://platform.openai.com/docs/models"},
+    "google": {"prefixes": ["gemini", "google/"], "source": "https://ai.google.dev/gemini-api/docs/models"},
+    "alibaba": {"prefixes": ["qwen", "alibaba/"], "source": "https://help.aliyun.com/zh/model-studio/getting-started/models"},
+    "moonshot": {"prefixes": ["kimi", "moonshot/"], "source": "https://platform.moonshot.cn/docs/intro"},
+    "minimax": {"prefixes": ["minimax", "minimax/"], "source": "https://platform.minimaxi.com/document/Models"},
+    "zhipu": {"prefixes": ["glm", "zhipu/"], "source": "https://open.bigmodel.cn/dev/api#language"}
+  }
+}

@@ -1,5 +1,6 @@
 """Synthetic, side-effect-free quota allocator tests."""
 
+from context_limits import INNER_CONTEXT_BYTE_LIMIT
 import importlib.util
 import json
 import unittest
@@ -28,7 +29,7 @@ class QuotaReplayTests(unittest.TestCase):
         }
         out = bound_context(raw)
         self.assertGreaterEqual(len(out["recalled"]), 2)
-        self.assertLessEqual(size(out) + 256, 10600)
+        self.assertLessEqual(size(out) + 256, INNER_CONTEXT_BYTE_LIMIT)
         self.assertEqual(out["capabilities"], raw["capabilities"])
         self.assertEqual(out, __import__("replay_quota").quota_context(raw, reserved_bytes=256))
 
@@ -278,3 +279,8 @@ class QuotaReplayTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_round_number_non_finite_defaults_to_first_round():
+    import replay_quota
+    assert replay_quota._round_number({"context_round": float("inf")}) == 1

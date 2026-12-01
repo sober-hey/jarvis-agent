@@ -14,11 +14,12 @@ from .browser import BrowserHistoryAdapter
 from .health import HealthAdapter
 from .location import LocationAdapter
 from .speech import SpeechAdapter
+from .digest import DayDigestAdapter, HealthDigestAdapter, LocationDigestAdapter, MacDigestAdapter
 
 
 def self_evaluate() -> dict[str, object]:
     """Describe polling boundaries without constructing or polling real adapters."""
-    from datetime import UTC
+    from datetime import UTC, datetime
 
     return {
         "module": "senses.api",
@@ -41,16 +42,26 @@ def self_evaluate() -> dict[str, object]:
 
 
 def default_adapters() -> list[Adapter]:
-    root = Path("/Volumes/扩展硬盘/hermes")
-    return [
-        LocationAdapter(root / "tracks"),
-        HealthAdapter(root / "health/health.db"),
-        ActivityWatchAdapter(
-            Path.home() / "Library/Application Support/activitywatch/aw-server/peewee-sqlite.v2.db"
-        ),
-        SpeechAdapter(root / "lifelog/data"),
-        BrowserHistoryAdapter(root / "lifelog/browser_history/chrome"),
+    # 2026-10-27 Hermes：原先写死 Mac 路径，搬上服务器后五个源全部读不到。
+    # JARVIS_SENSES_ROOT 指向服务器上的镜像根（结构与 Mac 生活中枢相同）。
+    configured = os.environ.get("JARVIS_SENSES_ROOT")
+    root = Path(configured or "/Volumes/扩展硬盘/hermes")
+    aw_db = (
+        root / "activitywatch/peewee-sqlite.v2.db"
+        if configured
+        else Path.home() / "Library/Application Support/activitywatch/aw-server/peewee-sqlite.v2.db"
+    )
+    adapters: list[Adapter] = [
+        LocationDigestAdapter(root / "tracks"),
+        HealthDigestAdapter(root / "health/health.db"),
+        MacDigestAdapter(root / "digests/mac"),
+        DayDigestAdapter(root),
     ]
+    # Legacy raw ActivityWatch ingestion is retained only for a deliberate
+    # compatibility rollback. Browser/speech will arrive as Mac summaries.
+    if os.environ.get("JARVIS_SENSES_RAW_ACTIVITYWATCH") == "1":
+        adapters.append(ActivityWatchAdapter(aw_db))
+    return adapters
 
 
 def default_data_root() -> Path:

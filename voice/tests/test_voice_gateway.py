@@ -293,6 +293,162 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(actual_thread, event_thread)
         self.assertTrue(kwargs["attempt_id"])
 
+    async def test_launcher_brain_follows_root_pinned_to_approved_backup_route(self):
+        import os
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+
+        import chat_launcher
+        import model_group
+        import voice_gateway as vg
+
+        def route(model):
+            return {
+                "model": model,
+                "provider": "custom",
+                "base_url": f"https://{model}.example.com/v1",
+                "api_mode": "chat_completions",
+                "context_length": 256000,
+                "reasoning_effort": "medium",
+            }
+
+        with tempfile.TemporaryDirectory(prefix="jarvis-voice-route-") as folder:
+            base = Path(folder)
+            config_dir = base / "cfg"
+            config_dir.mkdir(mode=0o700)
+            key_file = config_dir / "backup.key"
+            key_file.write_text("FAKE-VOICE-BACKUP\n")
+            key_file.chmod(0o600)
+            config_path = config_dir / "config.json"
+            backup = {**route("backup"), "key_file": str(key_file)}
+            config_path.write_text(json.dumps({**route("primary"), "fallbacks": [backup]}))
+            config_path.chmod(0o600)
+            root = chat_launcher.prepare_root(base / "data")
+            primary = chat_launcher.read_config(config_path, None)
+            group = model_group.load_group(
+                config_path, root, "FAKE-VOICE-PRIMARY", primary_config=primary
+            )
+            self.assertTrue(group is not None and group.approved)
+            # The resident daemon moved the shared root to the backup route.
+            pin = root / "engine-home/config.yaml"
+            pin.parent.mkdir(mode=0o700, exist_ok=True)
+            pin.write_text(chat_launcher.engine_pin_text(route("backup")))
+            os.chmod(pin, 0o600)
+            captured = []
+
+            def launch(*args, **kwargs):
+                captured.append((args, kwargs))
+                return {"ok": True, "text": "spoken reply", "generation_degraded": False}
+
+            brain = vg.LauncherBrain(primary, "FAKE-VOICE-PRIMARY", root, config_path=config_path)
+            with (
+                patch("chat_launcher.launch", side_effect=launch),
+                patch("chat_launcher.timeline_identity", return_value="timeline-fixture"),
+            ):
+                self.assertEqual(await brain("transcript"), "spoken reply")
+                pin.write_text(chat_launcher.engine_pin_text(route("primary")))
+                self.assertEqual(await brain("transcript"), "spoken reply")
+            (args, kwargs), (primary_args, primary_kwargs) = captured
+            self.assertEqual((args[0]["model"], args[1]), ("backup", "FAKE-VOICE-BACKUP"))
+            self.assertEqual(kwargs["route_id"], "fallback-1")
+            self.assertEqual(kwargs["expected_sha256"], group.routes[1].config_sha256)
+            self.assertEqual(kwargs["expected_binding_sha256"], group.routes[1].binding_sha256)
+            self.assertEqual(kwargs["source_channel"], "voice")
+            # Back on the primary pin: exactly the pre-A2 launch arguments.
+            self.assertIs(primary_args[0], primary)
+            self.assertEqual(primary_args[1], "FAKE-VOICE-PRIMARY")
+            self.assertFalse({"route_id", "expected_sha256"} & set(primary_kwargs))
+
+    async def test_launcher_brain_retries_once_only_when_pin_moved_before_launch(self):
+        import os
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+
+        import chat_launcher
+        import model_group
+        import voice_gateway as vg
+
+        def route(model):
+            return {
+                "model": model,
+                "provider": "custom",
+                "base_url": f"https://{model}.example.com/v1",
+                "api_mode": "chat_completions",
+                "context_length": 256000,
+                "reasoning_effort": "medium",
+            }
+
+        with tempfile.TemporaryDirectory(prefix="jarvis-voice-retry-") as folder:
+            base = Path(folder)
+            config_dir = base / "cfg"
+            config_dir.mkdir(mode=0o700)
+            key_file = config_dir / "backup.key"
+            key_file.write_text("FAKE-VOICE-BACKUP\n")
+            key_file.chmod(0o600)
+            config_path = config_dir / "config.json"
+            backup = {**route("backup"), "key_file": str(key_file)}
+            config_path.write_text(json.dumps({**route("primary"), "fallbacks": [backup]}))
+            config_path.chmod(0o600)
+            root = chat_launcher.prepare_root(base / "data")
+            primary = chat_launcher.read_config(config_path, None)
+            group = model_group.load_group(
+                config_path, root, "FAKE-VOICE-PRIMARY", primary_config=primary
+            )
+            self.assertTrue(group is not None and group.approved)
+            pin = root / "engine-home/config.yaml"
+            pin.parent.mkdir(mode=0o700, exist_ok=True)
+            pin.write_text(chat_launcher.engine_pin_text(route("primary")))
+            os.chmod(pin, 0o600)
+            captured = []
+
+            def launch(*args, **kwargs):
+                captured.append((args, kwargs))
+                if len(captured) == 1:
+                    # The daemon moved the shared pin between resolve and the
+                    # launcher's own pin check: proven never dispatched.
+                    pin.write_text(chat_launcher.engine_pin_text(route("backup")))
+                    raise chat_launcher.NotDispatched("pin moved")
+                return {"ok": True, "text": "spoken reply", "generation_degraded": False}
+
+            brain = vg.LauncherBrain(primary, "FAKE-VOICE-PRIMARY", root, config_path=config_path)
+            with (
+                patch("chat_launcher.launch", side_effect=launch),
+                patch("chat_launcher.timeline_identity", return_value="timeline-fixture"),
+            ):
+                self.assertEqual(await brain("transcript"), "spoken reply")
+            (first_args, first), (second_args, second) = captured
+            self.assertEqual(first_args[0]["model"], "primary")
+            self.assertEqual(
+                (second_args[0]["model"], second_args[1]), ("backup", "FAKE-VOICE-BACKUP")
+            )
+            self.assertEqual(second["route_id"], "fallback-1")
+            self.assertNotEqual(first["attempt_id"], second["attempt_id"])
+            # Route unchanged: the refusal is raised, never re-sent.
+            captured.clear()
+            with (
+                patch(
+                    "chat_launcher.launch",
+                    side_effect=chat_launcher.NotDispatched("busy"),
+                ) as refused,
+                patch("chat_launcher.timeline_identity", return_value="timeline-fixture"),
+            ):
+                with self.assertRaises(chat_launcher.NotDispatched):
+                    await brain("transcript")
+            self.assertEqual(refused.call_count, 1)
+            # An unknown outcome is never retried either.
+            with (
+                patch(
+                    "chat_launcher.launch",
+                    side_effect=chat_launcher.LauncherError("unknown"),
+                ) as unknown,
+                patch("chat_launcher.timeline_identity", return_value="timeline-fixture"),
+            ):
+                with self.assertRaises(chat_launcher.LauncherError):
+                    await brain("transcript")
+            self.assertEqual(unknown.call_count, 1)
+
     async def test_launcher_brain_degraded_result_is_not_spoken_or_retried(self):
         from pathlib import Path
         from unittest.mock import patch
@@ -616,6 +772,164 @@ class DashScopeTests(unittest.IsolatedAsyncioTestCase):
     async def test_task_id_mismatch_refused(self):
         with self.assertRaisesRegex(RuntimeError, "^provider_task_mismatch$"):
             await self.run_provider("tts", wrong_id=True)
+
+
+class LiveReplyTests(unittest.IsolatedAsyncioTestCase):
+    """边想边说: one PCM stream starts before the answer is final; MP3 path unchanged."""
+
+    HELLO = {
+        "type": "hello",
+        "device_type": "mac",
+        "sample_rate": 16000,
+        "channels": 1,
+        "encoding": "pcm_s16le",
+        "state": {},
+    }
+
+    def make(self, *, brain_release, stream_pcm=True, stream_raises=False):
+        import voice_gateway as vg
+
+        record = {
+            "streams": 0,
+            "stream_text": [],
+            "fallback": [],
+            "first_audio_before_answer": None,
+        }
+        answer_done = asyncio.Event()
+
+        class Stream:
+            def cancel(self):
+                pass
+
+            async def stream(self, fragments):
+                record["streams"] += 1
+                async for piece in fragments:
+                    record["stream_text"].append(piece)
+                    if stream_raises:
+                        raise vg.StreamingTTSError("mid_reply")
+                    if record["first_audio_before_answer"] is None:
+                        record["first_audio_before_answer"] = not answer_done.is_set()
+                    yield b"PCM:" + piece.encode()
+
+        class Provider(Speech):
+            def create_stream(self):
+                return Stream()
+
+            async def synthesize(self, text):
+                record["fallback"].append(text)
+                yield b"ID3" + text.encode()
+
+        async def reply(text, on_fragment=None):
+            for delta in ("你好，", "Sir。", "第二句来了", "。尾巴"):
+                if on_fragment is not None:
+                    await asyncio.to_thread(on_fragment, delta)
+                    await asyncio.sleep(0.02)
+            await brain_release.wait()
+            answer_done.set()
+            return "你好，Sir。第二句来了。尾巴"
+
+        app = vg.VoiceGateway(Provider(), reply)
+        return app, record, {**self.HELLO, "device_id": "live", "stream_pcm": stream_pcm}
+
+    async def collect(self, app, hello, release):
+        async with app.serve(port=0) as server:
+            async with connect(
+                f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}", proxy=None
+            ) as ws:
+                await ws.send(json.dumps(hello))
+                await ws.recv()
+                await ws.send(json.dumps({"type": "text", "device_id": "live", "text": "go"}))
+                seen = []
+                while True:
+                    item = json.loads(await asyncio.wait_for(ws.recv(), 3))
+                    seen.append(item)
+                    if item.get("type") == "audio" and not item.get("final"):
+                        release.set()
+                    if item.get("type") == "text" and item.get("role") == "assistant":
+                        release.set()
+                    if item.get("type") == "audio" and item.get("final"):
+                        break
+        await app.close()
+        return seen
+
+    async def test_pcm_client_hears_first_sentence_before_answer_is_final(self):
+        release = asyncio.Event()
+        app, record, hello = self.make(brain_release=release)
+        seen = await self.collect(app, hello, release)
+        self.assertEqual(record["streams"], 1, "exactly one TTS stream per reply")
+        self.assertTrue(record["first_audio_before_answer"], "audio must start before final text")
+        self.assertEqual("".join(record["stream_text"]), "你好，Sir。第二句来了。尾巴")
+        audio = [m for m in seen if m.get("type") == "audio"]
+        self.assertEqual(sum(1 for m in audio if m["final"]), 1, "one final per reply")
+        self.assertEqual({m["format"] for m in audio}, {"pcm_s16le"})
+        self.assertEqual(len({m["generation"] for m in audio}), 1)
+        self.assertEqual(record["fallback"], [])
+
+    async def test_mp3_client_keeps_one_whole_answer(self):
+        release = asyncio.Event()
+        release.set()
+        app, record, hello = self.make(brain_release=release, stream_pcm=False)
+        seen = await self.collect(app, hello, release)
+        self.assertEqual(record["streams"], 0)
+        self.assertEqual(record["fallback"], ["你好，Sir。第二句来了。尾巴"])
+        audio = [m for m in seen if m.get("type") == "audio"]
+        self.assertEqual([m["final"] for m in audio], [False, True])
+
+    async def test_mid_reply_stream_failure_sends_one_whole_mp3(self):
+        release = asyncio.Event()
+        release.set()
+        app, record, hello = self.make(brain_release=release, stream_raises=True)
+        seen = await self.collect(app, hello, release)
+        self.assertEqual(record["fallback"], ["你好，Sir。第二句来了。尾巴"])
+        audio = [m for m in seen if m.get("type") == "audio"]
+        self.assertEqual(audio[-1]["final"], True)
+        self.assertEqual(audio[-1]["format"], "mp3")
+
+    async def test_plain_reply_callable_without_on_fragment_still_works(self):
+        import voice_gateway as vg
+
+        async def reply(text):
+            return "ok。"
+
+        bridge_calls = []
+
+        class Provider(Speech):
+            async def synthesize(self, text):
+                bridge_calls.append(text)
+                yield b"ID3"
+
+        app = vg.VoiceGateway(Provider(), reply)
+        release = asyncio.Event()
+        release.set()
+        hello = {**self.HELLO, "device_id": "live", "stream_pcm": True}
+        await self.collect(app, hello, release)
+        self.assertEqual(bridge_calls, ["ok。"])
+
+
+class LiveReplyUnitTests(unittest.IsolatedAsyncioTestCase):
+    async def test_finish_without_fragments_queues_whole_answer(self):
+        import voice_gateway as vg
+
+        live = vg.LiveReply(asyncio.get_running_loop())
+        live.finish("全部。")
+        self.assertEqual([s async for s in live.sentences_iter()], ["全部。"])
+
+    async def test_finish_after_fragments_queues_only_tail(self):
+        import voice_gateway as vg
+
+        live = vg.LiveReply(asyncio.get_running_loop())
+        await asyncio.to_thread(live.feed, "第一句。第二")
+        await asyncio.sleep(0)
+        live.finish("第一句。第二句")
+        self.assertEqual([s async for s in live.sentences_iter()], ["第一句。", "第二句"])
+
+    async def test_abort_ends_iteration_and_ignores_late_feed(self):
+        import voice_gateway as vg
+
+        live = vg.LiveReply(asyncio.get_running_loop())
+        live.abort()
+        live.feed("迟到。")
+        self.assertEqual([s async for s in live.sentences_iter()], [])
 
 
 if __name__ == "__main__":

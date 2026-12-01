@@ -67,10 +67,12 @@ class ThinkController:
         knowledge_graph: KnowledgeGraph | None = None,
     ):
         self.data_root = Path(data_root).expanduser().absolute()
-        if ".." in self.data_root.parts or any(
-            p.is_symlink() for p in (self.data_root, *self.data_root.parents)
-        ):
+        # 2026-11-16 自查：统一走 path_guard（同上）。
+        from path_guard import reject_symlinks
+        if ".." in self.data_root.parts:
             raise ValueError("Controller data path must not contain traversal or symlinks")
+        reject_symlinks(self.data_root,
+                        "Controller data path must not contain traversal or symlinks")
         self.data_root.mkdir(parents=True, exist_ok=True, mode=0o700)
         info = self.data_root.stat()
         if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:

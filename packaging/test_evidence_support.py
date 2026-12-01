@@ -3,6 +3,7 @@
 import os
 import tempfile
 import unittest
+from datetime import UTC
 from pathlib import Path
 from unittest.mock import patch
 
@@ -31,13 +32,13 @@ class SelfEvaluationTests(unittest.TestCase):
     def test_owned_hook_returns_honest_schema_without_private_io(self):
         import importlib
         import json
-        from datetime import datetime, timezone
+        from datetime import datetime
         from unittest.mock import patch
 
         module = importlib.import_module("evidence_support")
         hook = getattr(module, "self_evaluate", None)
         self.assertTrue(callable(hook), "module-owned self_evaluate is missing")
-        before = datetime.now(timezone.utc)
+        before = datetime.now(UTC)
         with (
             patch("builtins.open", side_effect=AssertionError("private read")),
             patch("pathlib.Path.open", side_effect=AssertionError("private read")),
@@ -67,7 +68,7 @@ class SelfEvaluationTests(unittest.TestCase):
         evaluated = datetime.fromisoformat(report["last_evaluated_at"])
         self.assertIsNotNone(evaluated.utcoffset())
         self.assertGreaterEqual(evaluated, before)
-        self.assertLessEqual(evaluated, datetime.now(timezone.utc))
+        self.assertLessEqual(evaluated, datetime.now(UTC))
         json.dumps(report)
 
     def test_reports_own_mutable_lists(self):

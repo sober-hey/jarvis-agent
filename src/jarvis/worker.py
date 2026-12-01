@@ -1,18 +1,19 @@
-"""K0-007 Worker DRAFT; NOT_FROZEN / NOT_APPROVED, runtime_enabled=False.
+"""K0-007 Worker: offline fixtures by default, runtime only via the K0 switch.
 
-Explicit offline, in-memory fixtures only, matching TaskRepository's boundary.
-The project-scoped flock is held for the whole context; the OS releases it after
-process death once ALL copies of its fd are closed (do not fork while owning it).
-No CLI, publisher, migration or packaging/ integration is registered here.
+``JARVIS_K0_MODE=off`` keeps the original boundary: explicit ``draft_fixture``
+and in-memory databases only. The project-scoped flock is held for the whole
+context; the OS releases it after process death once ALL copies of its fd are
+closed (do not fork while owning it).
 """
 
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
+from jarvis.mode import enabled as _mode_enabled
 from jarvis.repository import (
     DraftOnlyError,
     RepositoryError,
@@ -26,13 +27,17 @@ RUNTIME_ENABLED = False
 _LOCK_NAME = ".jarvis-worker.lock"
 
 
-def _validate_fixture_connection(connection: sqlite3.Connection) -> None:
-    """Keep the K0-005 offline boundary; never opt in a file-backed runtime DB."""
+def _validate_fixture_connection(
+    connection: sqlite3.Connection, *, runtime: bool | None = None
+) -> None:
+    """Keep the K0-005 offline boundary unless the K0 switch is on."""
+    if runtime is None:
+        runtime = _mode_enabled()
     if connection.autocommit != sqlite3.LEGACY_TRANSACTION_CONTROL:
         raise RepositoryError("draft requires legacy transaction control (commit/rollback active)")
     if connection.row_factory is not None:
         raise RepositoryError("draft requires the default tuple row_factory")
-    if any(row[2] for row in connection.execute("PRAGMA database_list")):
+    if not runtime and any(row[2] for row in connection.execute("PRAGMA database_list")):
         raise DraftOnlyError("DRAFT only accepts in-memory fixture databases")
 
 
@@ -49,17 +54,19 @@ class Worker:
         connection: sqlite3.Connection,
         *,
         project_root: Path,
-        draft_fixture: bool = False,
+        draft_fixture: bool | None = None,
     ) -> None:
-        if draft_fixture is not True:
+        self._runtime = _mode_enabled()
+        if draft_fixture is not True and not self._runtime:
             raise DraftOnlyError("explicit offline draft_fixture=True required")
-        _validate_fixture_connection(connection)
+        _validate_fixture_connection(connection, runtime=self._runtime)
         self.project_root = Path(project_root).resolve(strict=True)
         if not self.project_root.is_dir():
             raise ValueError("project_root must be an existing directory")
         self.connection = connection
         self.lock_path = self.project_root / _LOCK_NAME
         self._lock = WorkerLock(self.lock_path)
+        self._draft_fixture = draft_fixture
         self._epoch: int | None = None
         self._executing = False
 
@@ -71,7 +78,7 @@ class Worker:
         return self._epoch
 
     def __enter__(self) -> Worker:
-        _validate_fixture_connection(self.connection)
+        _validate_fixture_connection(self.connection, runtime=self._runtime)
         if self.connection.in_transaction:
             raise RepositoryError("caller transaction is not allowed")
         if self.connection.execute("PRAGMA foreign_keys").fetchone() != (1,):
@@ -116,12 +123,18 @@ class Worker:
         ).fetchone() != (epoch,):
             raise StaleEpochError("worker epoch is no longer current")
 
-    def execute[Result](self, operation: Callable[[TaskRepository], Result]) -> Result:
+    def execute[Result](
+        self,
+        operation: Callable[[TaskRepository], Result],
+        *,
+        domain_guard: Callable[[str, Mapping[str, Any]], bool] | None = None,
+    ) -> Result:
         """Run one synchronous OFFLINE callback; every write uses repository fences.
 
         No filesystem/network effect, automatic retry or result inference is added.
-        k0_execution_slot_free remains fail-closed: no domain grant is injected.
-        Unknown outcomes must be reconciled by the future trusted adapter first.
+        domain_guard defaults to None, so k0_execution_slot_free stays fail-closed
+        unless the caller injects a real (non-fixture) guard. Unknown outcomes must
+        be reconciled by the trusted adapter first.
         A callback is not sandboxed and must not directly write/commit this DB.
         """
         self.assert_current_epoch()
@@ -131,7 +144,8 @@ class Worker:
             self.connection,
             worker_lock=self._lock,
             worker_epoch=self.epoch,
-            draft_fixture=True,
+            draft_fixture=self._draft_fixture,
+            domain_guard=domain_guard,
         )
         self._executing = True
         try:

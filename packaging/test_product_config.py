@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import threading
 import unittest
+from datetime import UTC
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
@@ -168,6 +169,31 @@ class ConfigTests(unittest.TestCase):
         with self.assertRaises(config.CredentialError):
             config.read_key(key_file=key_file, key_fd=0)
 
+    def test_read_key_registers_the_value_for_redaction(self) -> None:
+        # P1-5: a key read from disk was never registered, so a tool output that
+        # later contained it (e.g. `read_file .env`) leaked into approvals/audit.
+        import subprocess_env
+
+        secret = "SK-product-config-test-0123456789"
+        key_file = self.base / "registered.key"
+        key_file.write_text(secret + "\n", encoding="utf-8")
+        key_file.chmod(0o600)
+        self.assertNotIn(secret, subprocess_env.known_credential_values())
+        self.assertEqual(config.read_key(key_file=key_file), secret)
+        self.assertIn(secret, subprocess_env.known_credential_values())
+        values = subprocess_env.known_credential_values()
+        self.assertEqual(
+            subprocess_env.redact_text("prefix " + secret + " suffix", values),
+            "prefix [REDACTED] suffix",
+        )
+        # Nothing about the value is written to a log record or an exception.
+        import logging
+
+        with self.assertLogs(level="DEBUG") as captured:
+            logging.getLogger("product_config").debug("probe")
+            self.assertEqual(config.read_key(key_file=key_file), secret)
+        self.assertNotIn(secret, "\n".join(captured.output))
+
     def test_real_launcher_fake_http_uses_generated_config_and_deduplicates_attempt(self) -> None:
         requests: list[dict[str, Any]] = []
 
@@ -293,13 +319,13 @@ class SelfEvaluationTests(unittest.TestCase):
     def test_owned_hook_returns_honest_schema_without_private_io(self):
         import importlib
         import json
-        from datetime import datetime, timezone
+        from datetime import datetime
         from unittest.mock import patch
 
         module = importlib.import_module("product_config")
         hook = getattr(module, "self_evaluate", None)
         self.assertTrue(callable(hook), "module-owned self_evaluate is missing")
-        before = datetime.now(timezone.utc)
+        before = datetime.now(UTC)
         with (
             patch("builtins.open", side_effect=AssertionError("private read")),
             patch("pathlib.Path.open", side_effect=AssertionError("private read")),
@@ -329,7 +355,7 @@ class SelfEvaluationTests(unittest.TestCase):
         evaluated = datetime.fromisoformat(report["last_evaluated_at"])
         self.assertIsNotNone(evaluated.utcoffset())
         self.assertGreaterEqual(evaluated, before)
-        self.assertLessEqual(evaluated, datetime.now(timezone.utc))
+        self.assertLessEqual(evaluated, datetime.now(UTC))
         json.dumps(report)
 
     def test_reports_own_mutable_lists(self):

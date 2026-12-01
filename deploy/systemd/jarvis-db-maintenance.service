@@ -1,0 +1,38 @@
+[Unit]
+Description=JARVIS 数据库维护（归档 → 校验 → 删除 → 压缩）
+Documentation=file:///opt/jarvis/docs/reports/SELFDEV_db_maintenance.md
+# 低峰时段跑；在此之前先把快照写成功，任何一步失败都不往下删。
+# 维护脚本自己会拿 <data-root>/maintenance.lock，与另一次维护互斥；
+# 与守护进程之间靠「04:30 低峰 + .backup 快照 + BEGIN IMMEDIATE 短事务」共存。
+After=jarvis-daemon.service
+ConditionPathExists=/var/lib/jarvis/loop-data
+
+[Service]
+Type=oneshot
+User=jarvis
+Group=jarvis
+WorkingDirectory=/opt/jarvis
+Environment=PYTHONUNBUFFERED=1
+Environment=JARVIS_HOME=/var/lib/jarvis
+StateDirectory=jarvis
+LogsDirectory=jarvis
+# 生产库 2.5G、VACUUM 可能要几分钟；给足时间但不要无限挂着。
+TimeoutStartSec=1800
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+RestrictSUIDSGID=yes
+RemoveIPC=yes
+ReadWritePaths=/var/lib/jarvis
+RestrictAddressFamilies=AF_UNIX
+
+# 默认是干跑；只有显式 --apply 才动手。归档目录按 UTC 日期分桶，可回溯恢复。
+ExecStart=/opt/jarvis/packaging/runtime/engine-venv/bin/python3 -B /opt/jarvis/scripts/db_maintenance.py --root /var/lib/jarvis/loop-data --archive-root /var/lib/jarvis/archive --snapshot-root /var/lib/jarvis/backups/db --apply
+
+[Install]
+WantedBy=multi-user.target

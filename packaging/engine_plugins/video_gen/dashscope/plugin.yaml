@@ -1,0 +1,7 @@
+name: dashscope
+version: 0.1.0
+description: Alibaba Cloud Bailian / DashScope text-to-video and image-to-video (wan2.x-t2v)
+author: JARVIS
+kind: backend
+requires_env:
+  - JARVIS_DASHSCOPE_KEY

@@ -1,38 +1,16 @@
 #!/bin/sh
-# 记忆库热备份：在线一致性快照 + 保留策略 + 可恢复性校验。
-# 用法：backup_mind_db.sh [目标目录]
-# 说明：sqlite3 .backup 在 WAL 模式下也能取到一致快照，不需要停服务。
+# ENG-008 (AUDIT_COWORK_20261023): this used to be the whole implementation
+# (mind.db only, default-umask 0644/0755 output, `sha256sum` which does not
+# exist on macOS -- so on the current production host it exited 1 right after
+# a successful backup and the retention cleanup below it never ran). The real
+# implementation is now scripts/backup_data.py (every *.db under the data
+# root, 0700/0600 output, manifest + integrity_check, age-based retention,
+# portable hashlib). This file is kept only so existing launchd/cron/systemd
+# timers that call `backup_mind_db.sh [DEST]` keep working unchanged.
+#
+# Note one behavior change: JARVIS_BACKUP_KEEP used to be a backup *count*
+# (`tail -n +$((KEEP+1))`); scripts/backup_data.py treats it as a day count
+# (age-based retention, like the rest of the tool). See deploy/README.md.
 set -eu
-
-SRC="${JARVIS_HOME:-$HOME/.jarvis}/loop-data/mind.db"
-DEST="${1:-${JARVIS_BACKUP_DIR:-$HOME/.jarvis/backups}}"
-KEEP="${JARVIS_BACKUP_KEEP:-14}"
-STAMP="$(date +%Y%m%dT%H%M%S)"
-
-mkdir -p "$DEST"
-[ -f "$SRC" ] || { echo "找不到记忆库：$SRC" >&2; exit 1; }
-
-TMP="$DEST/mind-$STAMP.db.part"
-OUT="$DEST/mind-$STAMP.db"
-
-# 一致性快照（WAL 下也安全）
-sqlite3 "$SRC" ".backup '$TMP'"
-mv "$TMP" "$OUT"
-
-# 校验：能打开、能过 integrity_check、行数与源库一致
-CHECK="$(sqlite3 "$OUT" "PRAGMA integrity_check;")"
-[ "$CHECK" = "ok" ] || { echo "备份损坏：$OUT（$CHECK）" >&2; exit 1; }
-SRC_ROWS="$(sqlite3 "$SRC" "SELECT count(*) FROM entries;")"
-DST_ROWS="$(sqlite3 "$OUT" "SELECT count(*) FROM entries;")"
-[ "$SRC_ROWS" = "$DST_ROWS" ] || { echo "行数不一致：源 $SRC_ROWS / 备份 $DST_ROWS" >&2; exit 1; }
-
-# 校验过程会建 WAL 边车文件，备份集里不留它们
-rm -f "$OUT-wal" "$OUT-shm"
-sha256sum "$OUT" > "$OUT.sha256"
-
-# 保留最近 N 份
-ls -1t "$DEST"/mind-*.db 2>/dev/null | tail -n +$((KEEP + 1)) | while read -r old; do
-  rm -f "$old" "$old.sha256"
-done
-
-echo "OK $OUT rows=$DST_ROWS"
+DIR="$(cd "$(dirname "$0")" && pwd)"
+exec python3 -B "$DIR/backup_data.py" backup "$@"

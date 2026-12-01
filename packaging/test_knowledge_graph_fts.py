@@ -9,13 +9,14 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
+from evidence_support import private_scratch_base
 from knowledge_graph import KnowledgeGraph, _query_terms
 
 
 class KnowledgeGraphFtsTests(unittest.TestCase):
     def setUp(self) -> None:
-        # PrivateStore rejects the host scratch tree, including TMPDIR.
-        self.temp = tempfile.TemporaryDirectory(prefix="kg-r1-test-", dir=Path.home() / ".jarvis")
+        # PrivateStore rejects the host scratch tree; use a fresh 0700 root we own.
+        self.temp = tempfile.TemporaryDirectory(prefix="kg-r1-test-", dir=private_scratch_base())
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.kg = KnowledgeGraph(self.root)

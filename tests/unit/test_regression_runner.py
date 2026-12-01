@@ -6,6 +6,7 @@ import importlib.util
 import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -83,3 +84,32 @@ def test_runner_propagates_every_suite_failure_and_cleans_temporary_root(
     assert len(commands) == 3
     assert len(set(roots)) == 1
     assert not roots[0].exists()
+
+
+def test_temporary_root_falls_back_when_project_parent_is_unwritable(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    spec = importlib.util.spec_from_file_location("regression_runner_root", SCRIPT)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    sibling = tmp_path / "root-owned-parent"
+    sibling.mkdir()
+    project = sibling / "project"
+    project.mkdir()
+    fallback = Path(tempfile.gettempdir()).resolve()
+    tried: list[Path] = []
+    real = tempfile.TemporaryDirectory
+
+    def fake_temporary_directory(*args: Any, **kwargs: Any) -> tempfile.TemporaryDirectory[str]:
+        target = Path(kwargs["dir"])
+        tried.append(target)
+        if target == sibling:
+            raise PermissionError(13, "Permission denied", str(target))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(tempfile, "TemporaryDirectory", fake_temporary_directory)
+    with module._temporary_directory(project) as folder:
+        assert Path(folder).is_dir()
+        assert Path(folder).parent == fallback
+    assert tried == [sibling, fallback]

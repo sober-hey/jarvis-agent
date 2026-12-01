@@ -301,6 +301,9 @@ def test_bypassed_model_validation_does_not_bypass_planner_validation() -> None:
         Planner().plan(_payload(input=nested))
 
 
+REPO = Path(__file__).resolve().parents[2]
+
+
 def test_determinism_across_processes_and_hash_seeds(tmp_path: Path) -> None:
     script = (
         "import json,sys; from jarvis.planner import Planner; "
@@ -313,7 +316,17 @@ def test_determinism_across_processes_and_hash_seeds(tmp_path: Path) -> None:
             capture_output=True,
             text=True,
             cwd=tmp_path,
-            env=os.environ | {"PYTHONHASHSEED": seed, "TZ": timezone},
+            env=os.environ
+            | {
+                "PYTHONHASHSEED": seed,
+                "TZ": timezone,
+                # cwd 换成 tmp_path 后，PYTHONPATH 里的**相对**路径（run_gates 用的正是
+                # `src:packaging:.`）会相对 tmp_path 解析 → 子进程 import jarvis 直接失败。
+                # 那报的不是"不确定性"，是测试自己丢了模块搜索路径。这里给绝对路径。
+                "PYTHONPATH": os.pathsep.join(
+                    [str(REPO / "src"), str(REPO / "packaging"), str(REPO)]
+                ),
+            },
             timeout=15,
         ).stdout
         for seed, timezone in (("1", "UTC"), ("987654", "Asia/Shanghai"))

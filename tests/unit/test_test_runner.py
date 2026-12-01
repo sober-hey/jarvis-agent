@@ -372,8 +372,13 @@ def test_timeout_stops_descendant_in_same_process_group(tmp_path: Path) -> None:
         f"    Path({str(pid_file)!r}).write_text(str(child.pid))\n"
         "    time.sleep(30)\n",
     )
+    # The timeout must outlast inner-pytest bootstrap (idle `python -m pytest
+    # --version` alone is ~0.7s on this host, more under load) AND the spawn of the
+    # grandchild that writes the pid file. At 0.75s the process group was killed
+    # before the test body ever ran, so no pid file existed and the test failed for
+    # the wrong reason instead of checking descendant cleanup.
     result = candidate.AutomatedTestRunner().run_tests(
-        candidate.TestSpec("notes", path, timeout_s=0.75)
+        candidate.TestSpec("notes", path, timeout_s=6.0)
     )
     assert result.timed_out
     pid = int(pid_file.read_text())

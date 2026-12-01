@@ -1,8 +1,9 @@
-"""K0-005 DRAFT repository; NOT_FROZEN, NOT_APPROVED, runtime_enabled=False.
+"""K0-005 repository: offline fixtures by default, runtime only via the K0 switch.
 
-Only explicitly opted-in, in-memory design fixtures are accepted. This module is
-not wired to a Worker, publisher, migrations, CLI or any packaging/ database.
-Event identity/digest/authority and cancellation arbiter remain DRAFT_PENDING_DP.
+``JARVIS_K0_MODE=off`` (the default) keeps every previous guard: callers must
+opt in with ``draft_fixture=True`` and only in-memory databases are accepted.
+``shadow``/``on`` relax exactly that pair of restrictions — nothing else. Event
+identity/digest/authority and the cancellation arbiter remain DRAFT_PENDING_DP.
 """
 
 from __future__ import annotations
@@ -18,7 +19,10 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
+from jarvis.mode import enabled as _mode_enabled
+
 DRAFT_STATUS = "DRAFT_PENDING_DP"
+# Kept for compatibility with earlier importers; prefer ``runtime_enabled()``.
 RUNTIME_ENABLED = False
 
 
@@ -76,6 +80,17 @@ def cancellation_disposition(
 
 
 DomainGuard = Callable[[str, Mapping[str, Any]], object]
+
+
+def runtime_enabled() -> bool:
+    """True only when ``JARVIS_K0_MODE`` is ``shadow`` or ``on``.
+
+    The switch is the single source of truth for allowing a file-backed K0
+    database and for ``Worker`` to run outside in-memory fixtures. It is read on
+    every check (never cached) so a test or a daemon restart cannot inherit a
+    stale grant.
+    """
+    return _mode_enabled()
 
 
 class WorkerLock:
@@ -145,15 +160,16 @@ class TaskRepository:
         *,
         worker_lock: WorkerLock,
         worker_epoch: int,
-        draft_fixture: bool = False,
+        draft_fixture: bool | None = None,
         transition_guards: Mapping[tuple[str, str], Sequence[str]] | None = None,
         domain_guard: DomainGuard | None = None,
     ) -> None:
-        if draft_fixture is not True:
+        self._runtime = runtime_enabled()
+        if draft_fixture is not True and not self._runtime:
             raise DraftOnlyError("explicit offline draft_fixture=True required")
         if type(worker_epoch) is not int or worker_epoch < 0:
             raise ValueError("worker_epoch must be an exact nonnegative integer")
-        self._validate_connection(connection)
+        self._validate_connection(connection, runtime=self._runtime)
         self.connection = connection
         self.worker_lock = worker_lock
         self.worker_epoch = worker_epoch
@@ -167,14 +183,18 @@ class TaskRepository:
         self._domain_guard = domain_guard
 
     @staticmethod
-    def _validate_connection(connection: sqlite3.Connection) -> None:
+    def _validate_connection(
+        connection: sqlite3.Connection, *, runtime: bool | None = None
+    ) -> None:
+        if runtime is None:
+            runtime = runtime_enabled()
         if connection.autocommit != sqlite3.LEGACY_TRANSACTION_CONTROL:
             raise RepositoryError(
                 "draft requires legacy transaction control (commit/rollback active)"
             )
         if connection.row_factory is not None:
             raise RepositoryError("draft requires the default tuple row_factory")
-        if any(row[2] for row in connection.execute("PRAGMA database_list")):
+        if not runtime and any(row[2] for row in connection.execute("PRAGMA database_list")):
             raise DraftOnlyError("DRAFT only accepts in-memory fixture databases")
 
     def _fence(self) -> None:

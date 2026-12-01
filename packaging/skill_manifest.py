@@ -12,9 +12,15 @@ import json
 import re
 from dataclasses import dataclass, field, fields, replace
 from datetime import UTC, datetime
-from enum import StrEnum
+from enum import Enum
 from fnmatch import fnmatchcase
-from typing import Self, cast
+from typing import cast
+
+try:
+    from typing import Self
+except ImportError:
+    from typing import Self
+
 
 RUNTIME_ENABLED = True
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*", re.ASCII)
@@ -89,7 +95,7 @@ def _text(name: str, value: object) -> None:
     value.encode("utf-8", errors="strict")
 
 
-class SkillCapability(StrEnum):
+class SkillCapability(str, Enum):  # noqa: UP042 - keep str+Enum: str(member) stays 'Class.MEMBER', StrEnum would alter it
     """Declared effects, not an execution grant or enforced sandbox policy."""
 
     READ_ONLY = "READ_ONLY"
@@ -121,6 +127,9 @@ class SkillManifest:
     checksum: str = ""
     # Authored in JARVIS's first person; empty keeps legacy metadata compatible.
     description_for_system_prompt: str = ""
+    # SHA-256 of skill.py bytes at install time; empty for legacy skills.
+    # When non-empty, loader verifies actual bytes match before executing.
+    implementation_sha256: str = ""
 
     @staticmethod
     def self_evaluate() -> dict[str, object]:
@@ -146,6 +155,10 @@ class SkillManifest:
             raise TypeError("description_for_system_prompt must be text")
         if self.description_for_system_prompt:
             _text("description_for_system_prompt", self.description_for_system_prompt)
+        if type(self.implementation_sha256) is not str:
+            raise TypeError("implementation_sha256 must be a string")
+        if self.implementation_sha256 and not re.fullmatch(r"[0-9a-f]{64}", self.implementation_sha256):
+            raise ValueError("implementation_sha256 must be a lowercase SHA-256 hex string or empty")
         validate_name(self.name)
         _version(self.version)
         if type(self.created_at) is not int or not 0 <= self.created_at < 2**63:
@@ -181,6 +194,9 @@ class SkillManifest:
         # Preserve existing on-disk checksums when the optional field is absent.
         if self.description_for_system_prompt:
             metadata["description_for_system_prompt"] = self.description_for_system_prompt
+        # Include implementation_sha256 in checksum-covered metadata when set.
+        if self.implementation_sha256:
+            metadata["implementation_sha256"] = self.implementation_sha256
         return metadata
 
     def compute_checksum(self) -> str:
@@ -263,6 +279,7 @@ class SkillManifest:
             description_for_system_prompt=cast(
                 str, values.get("description_for_system_prompt", "")
             ),
+            implementation_sha256=cast(str, values.get("implementation_sha256", "")),
         )
 
     def matches(self, text: str) -> bool:

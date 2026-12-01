@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import sqlite3
 import subprocess
@@ -12,14 +11,20 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from curiosity import Curiosity, MAX_HISTORICAL_ORIGINS_PER_ROUND, event_evidence
+from curiosity import (
+    MAX_HISTORICAL_ORIGINS_PER_ROUND,
+    Curiosity,
+    _provenance_fingerprint,
+    event_evidence,
+)
+from evidence_support import private_scratch_base
 from inner_loop import MindStore, Record
 
 
 class BeliefOriginDedupeTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory(
-            prefix="belief-origin-test-", dir=Path.home() / ".jarvis"
+            prefix="belief-origin-test-", dir=private_scratch_base()
         )
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
@@ -58,7 +63,9 @@ class BeliefOriginDedupeTests(unittest.TestCase):
     def replay_projection(self, catalog: list[Record], event: Record, evidence: Record) -> None:
         # A different catalog's durable projection may lag acknowledgements from
         # another catalog; its cursor has already passed the marker in entries.
-        key = hashlib.sha256(json.dumps(catalog, sort_keys=True).encode()).hexdigest()
+        # Use the real provenance key (BRAIN-005: cosmetic catalog fields like
+        # `name`/`available` no longer change this key, only id/call.source do).
+        key = _provenance_fingerprint(catalog)
         with self.store.connection() as db:
             seq = db.execute("SELECT seq FROM entries WHERE id=?", (event["id"],)).fetchone()[0]
             db.execute(
@@ -81,7 +88,9 @@ class BeliefOriginDedupeTests(unittest.TestCase):
         event, evidence = self.historical_event()
         self.curiosity.context([], self.catalog, 1)
         self.assertEqual(self.store.count("belief_origin"), 1)
-        other_catalog = [{**self.catalog[0], "name": "new catalog view"}]
+        # Differ in `id` (provenance-relevant), not a cosmetic field: BRAIN-005
+        # made the cursor key ignore fields event_evidence() never reads.
+        other_catalog = [{**self.catalog[0], "id": "sensor-v2"}]
         self.replay_projection(other_catalog, event, evidence)
         reopened = MindStore(self.root)
         child = subprocess.run(
@@ -114,6 +123,16 @@ class BeliefOriginDedupeTests(unittest.TestCase):
         self.assertGreater(self.store.count("belief_origin"), 0)
         self.assertEqual(self.store.count("recall"), 1)
 
+    def acknowledged_origins(self) -> int:
+        """Receipts plus exact handled markers: every historical origin acknowledged so far."""
+        with self.store.connection() as db:
+            handled = db.execute("SELECT count(*) FROM memory_origin_handled_v1").fetchone()[0]
+        return handled + self.store.count("belief_origin")
+
+    def semantic_key_count(self) -> int:
+        with self.store.connection() as db:
+            return db.execute("SELECT count(*) FROM memory_origin_keys_v1").fetchone()[0]
+
     def test_backlog_drains_across_restart_without_starving_fresh_evidence(self) -> None:
         for _ in range(80):
             self.historical_event()
@@ -128,10 +147,15 @@ class BeliefOriginDedupeTests(unittest.TestCase):
             },
             source="senses:sample",
         )
-        for number, expected in enumerate((32, 64, 80, 80), 1):
+        # All 80 observations share one semantic source, so suppression keeps a single
+        # receipt: backlog progress is only visible as exact handled markers, never as
+        # belief_origin growth.
+        for number, acknowledged in enumerate((32, 64, 80, 80), 1):
             curiosity = Curiosity(MindStore(self.root))
             context = curiosity.context([], self.catalog, number)
-            self.assertEqual(self.store.count("belief_origin"), expected)
+            self.assertEqual(self.acknowledged_origins(), acknowledged)
+            self.assertEqual(self.store.count("belief_origin"), 1)
+            self.assertEqual(self.semantic_key_count(), 1)
             self.assertEqual([row["id"] for row in context["pending_observations"]], [fresh["id"]])
             self.assertFalse(self.store.exists("belief_origin", where={"origin_id": fresh["id"]}))
         self.assertEqual(MAX_HISTORICAL_ORIGINS_PER_ROUND, 32)

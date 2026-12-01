@@ -1,0 +1,30 @@
+{
+  "skill": "polybrain",
+  "version": "jarvis-1",
+  "upstream": {
+    "project": "PolyBrain",
+    "author": "LatticeAG",
+    "license": "GPL-3.0",
+    "entry": "scripts/orchestrate.py"
+  },
+  "files": [
+    {
+      "path": "scripts/orchestrate.py",
+      "mode": "replace",
+      "payload": "orchestrate.py",
+      "upstream_fixture": "upstream/orchestrate.py",
+      "upstream_sha256": "b00152bffc188b9418a5f12af3ba122293db92569d18a90da6bc5f78e75f0491",
+      "patched_sha256": "3c38b5220454b0de5df92f1e47569a532e9b2a639d518f6a2b389b957cb9c00a",
+      "summary": "超时保留已产出内容并标记 INCOMPLETE；研究/构建全空或全超时则失败退出写 FAILED.json，不再空跑合成；合成在核查之前执行，前置核查对象为研究阶段原始输出；toolsets 通过 -t 显式传给 hermes；prompt 走 --query-file（不再经 shell）；搜索/抓取改为编排器预取本地证据包。"
+    },
+    {
+      "path": "scripts/polybrain_evidence.py",
+      "mode": "create",
+      "payload": "polybrain_evidence.py",
+      "upstream_sha256": "",
+      "patched_sha256": "3f39a35c93cb481fd26029c04b958ec9f7f8c2c0f8377b7c6888647615cd5df6",
+      "summary": "JARVIS 新增模块：证据预取。复用 JARVIS packaging/search.py 的后端选择（有 key 用 DeepSeek Search/Fetch，否则 360/搜狗），把来源抓成本地快照供研究员阅读。"
+    }
+  ],
+  "note_sha_refresh": "patched_sha256 于 2026-11-13 按实际载荷重算：2fd47544（site_paths 集中化）改了 polybrain_evidence.py 但未同步本清单，导致安装期校验报“载荷被改动过”。不含逻辑改动。"
+}

@@ -199,13 +199,27 @@ class MissingEvidenceTests(unittest.TestCase):
             [thought("t1", "review", ["t2"])],
             [thought("t1", "inference", ["fabricated"])],
             [thought("t1", "idle", []), thought("t1", "idle", [])],
-            [thought("t1", "reflection", [])],
             [{**thought("t1", "inference", []), "question": {}}],
         ):
             with self.subTest(thoughts=thoughts), self.assertRaises(ValueError):
                 validate(
                     json.dumps({"thoughts": thoughts, "resolved_questions": []}), set(), [], []
                 )
+
+    def test_unknown_thought_kind_is_dropped_and_audited_not_round_fatal(self):
+        # A kind outside KINDS has no downstream meaning; under the relaxed
+        # envelope contract it drops the single row and lands in the ledger
+        # instead of voiding the whole round.
+        parsed = validate(
+            json.dumps(
+                {"thoughts": [thought("t1", "reflection", [])], "resolved_questions": []}
+            ),
+            set(),
+            [],
+            [],
+        )
+        self.assertEqual(parsed["thoughts"], [])
+        self.assertEqual(parsed["validation_degradations"][0]["reason"], "invalid_thought_kind")
 
     def test_question_rules_remain_strict_but_valid_dependent_question_is_dropped(self):
         q = {
@@ -233,10 +247,10 @@ class MissingEvidenceTests(unittest.TestCase):
         self.assertEqual(parsed["validation_degradations"][-1]["action"], "deferred")
 
     def test_prompt_stays_answer_free_and_context_budgeted(self):
+        from context_limits import INNER_CONTEXT_BYTE_LIMIT
         from curiosity import INSTRUCTIONS as CURIOSITY_INSTRUCTIONS
         from inner_runtime import INSTRUCTIONS, answer_terms, bound_context
-        from test_context_budget import stalled_context, byte_size
-        from context_limits import INNER_CONTEXT_BYTE_LIMIT
+        from test_context_budget import byte_size, stalled_context
 
         self.assertEqual(answer_terms(INSTRUCTIONS), [])
         self.assertIn("非 idle 念头必须列真实 refs", INSTRUCTIONS)
@@ -289,11 +303,20 @@ class TolerantResponseJsonTests(unittest.TestCase):
                 parse_response_json(value)
 
     def test_malformed_json_is_not_guessed_or_retried(self):
+        """A missing separator is the only defect the parser may repair.
+
+        The decoder names the missing comma, the repair inserts exactly that one
+        character and re-parses the whole document; no value is invented,
+        reordered or dropped, so the caller still only ever sees the members the
+        model actually wrote. Bare tokens, broken brackets and truncation still
+        raise, and a repair that does not yield a valid document is discarded.
+        """
         from inner_runtime import parse_response_json
 
-        for value in ('{"a": unquoted}', '{"a": 1 "b": 2}', '{"a":]}'):
+        for value in ('{"a": unquoted}', '{"a":]}', '{"a": 1 "b": 2'):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 parse_response_json(value)
+        self.assertEqual(parse_response_json('{"a": 1 "b": 2}'), {"a": 1, "b": 2})
 
 
 if __name__ == "__main__":

@@ -2,10 +2,11 @@
 
 import importlib.util
 import os
-from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
 MODULE = Path(__file__).with_name("git_ops.py")
 SCRATCH = Path(os.environ["TMPDIR"]).resolve()
@@ -185,13 +186,73 @@ class GitOpsChecks(unittest.TestCase):
         self.git("checkout", "--detach")
         self.assertEqual(self.go.current_branch(), "HEAD")
 
+    def test_subprocess_env_excludes_ambient_credentials_and_keeps_allowlist(self):
+        captured = []
+        original_run = subprocess.run
 
-class SelfEvaluationTests(unittest.TestCase):
+        def spy(*args, **kwargs):
+            captured.append(kwargs.get("env"))
+            return original_run(*args, **kwargs)
+
+        with (
+            patch.object(subprocess, "run", side_effect=spy),
+            patch.dict(os.environ, {"FAKE_GIT_API_TOKEN": "fake-secret-value-123456"}),
+        ):
+            self.go.status()
+        self.assertTrue(captured)
+        for env in captured:
+            self.assertIsNotNone(env)
+            self.assertNotIn("FAKE_GIT_API_TOKEN", env)
+            self.assertIn("PATH", env)
+
+    def test_git_terminal_prompt_is_disabled_so_a_credential_helper_cannot_block(self):
+        # NIT (audit TASK-009): without GIT_TERMINAL_PROMPT=0, a missing
+        # credential helper can block this synchronous call on an
+        # interactive prompt that can never be answered.
+        captured = []
+        original_run = subprocess.run
+
+        def spy(*args, **kwargs):
+            captured.append(kwargs.get("env"))
+            return original_run(*args, **kwargs)
+
+        with patch.object(subprocess, "run", side_effect=spy):
+            self.go.status()
+        self.assertTrue(captured)
+        for env in captured:
+            self.assertEqual(env.get("GIT_TERMINAL_PROMPT"), "0", env)
+
+
+    def test_subprocess_run_always_has_timeout_and_git_terminal_prompt(self):
+        # Audit TASK-009: every git subprocess must have a timeout so hooks/signing
+        # cannot block indefinitely, and GIT_TERMINAL_PROMPT=0 so credential prompts
+        # fail fast.
+        captured: list[dict] = []
+        original_run = subprocess.run
+
+        def spy(*args, **kwargs):
+            captured.append(kwargs)
+            return original_run(*args, **kwargs)
+
+        with patch.object(subprocess, "run", side_effect=spy):
+            self.go.status()
+        self.assertTrue(captured)
+        for kwargs in captured:
+            self.assertIn("timeout", kwargs, "subprocess.run call missing timeout")
+            self.assertIsNotNone(kwargs["timeout"])
+            env = kwargs.get("env", {})
+            self.assertEqual(
+                env.get("GIT_TERMINAL_PROMPT"),
+                "0",
+                "GIT_TERMINAL_PROMPT=0 missing from subprocess env",
+            )
+
+
     def test_module_hook_is_offline_and_describes_real_limits(self):
-        import builtins
         from contextlib import ExitStack
         from datetime import UTC, datetime, timedelta
         from unittest.mock import patch
+
         import git_ops as module
 
         hook = getattr(module, "self_evaluate", None)

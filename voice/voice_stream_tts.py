@@ -16,13 +16,12 @@ from __future__ import annotations
 import asyncio
 import json
 import math
-import os
-import stat
 import uuid
 from collections.abc import AsyncIterable, AsyncIterator
 from pathlib import Path
 from typing import Any, cast
 
+from voice_credentials import CredentialFileError, read_owner_only_file
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 
@@ -93,18 +92,8 @@ class SentenceBuffer:
 
 def _read_key(path: Path) -> str:
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, "r", encoding="ascii") as handle:
-            info = os.fstat(handle.fileno())
-            if (
-                not stat.S_ISREG(info.st_mode)
-                or stat.S_IMODE(info.st_mode) != 0o600
-                or info.st_uid != os.getuid()
-                or info.st_size > 4096
-            ):
-                raise AuthenticationError("DashScope key file must be owner-only mode 0600")
-            key = handle.read(4097).strip()
-    except (OSError, UnicodeError):
+        key = read_owner_only_file(path, encoding="ascii").strip()
+    except CredentialFileError:
         raise AuthenticationError("DashScope key file cannot be read") from None
     if not key or any(char.isspace() for char in key) or not key.isascii():
         raise AuthenticationError("DashScope key file is invalid")
@@ -191,16 +180,18 @@ class StreamingTTS:
         self._cancel_task = None
         socket: ClientConnection | None = None
         try:
-            async with asyncio.timeout(self.task_timeout):
-                key = _read_key(self.key_path)
+            key = _read_key(self.key_path)
             socket = await self._open(key)
             self._socket = socket
             if self._cancelled.is_set():
                 await socket.close()
                 return
             task_id = str(uuid.uuid4())
-            await socket.send(json.dumps(self._run_task(task_id), ensure_ascii=False))
-            await self._wait_for_started(socket, task_id)
+            # The handshake must be bounded: a provider that accepts the TCP
+            # connection and then says nothing used to hang the caller forever.
+            async with asyncio.timeout(self.connect_timeout):
+                await socket.send(json.dumps(self._run_task(task_id), ensure_ascii=False))
+                await self._wait_for_started(socket, task_id)
             queue: asyncio.Queue[object] = asyncio.Queue(maxsize=32)
             runner = asyncio.create_task(self._run_io(socket, task_id, fragments, queue))
             try:
@@ -368,7 +359,11 @@ class StreamingTTS:
         self, socket: ClientConnection, task_id: str, queue: asyncio.Queue[object]
     ) -> None:
         try:
-            async for raw in socket:
+            while True:
+                # Every frame is bounded by task_timeout: a stalled stream must
+                # surface as a network error, never as an endless wait.
+                async with asyncio.timeout(self.task_timeout):
+                    raw = await socket.recv()
                 if isinstance(raw, bytes):
                     await queue.put(raw)
                     continue
@@ -378,7 +373,9 @@ class StreamingTTS:
                     raise _provider_failure(event)
                 if event_type == "task-finished":
                     return
-        except (ConnectionClosed, OSError, TimeoutError) as exc:
+        except ConnectionClosed:
+            return
+        except (OSError, TimeoutError) as exc:
             if not self._cancelled.is_set():
                 raise _network_error(exc) from None
 

@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark"><title>JARVIS · 回看</title>
+  <link rel="stylesheet" href="./styles.css">
+  <script src="./turn-trace.js" defer></script>
+</head>
+<body>
+  <main>
+    <header>
+      <div class="brand">JARVIS · 回看</div>
+      <div class="connection-row">
+        <span id="trace-status" role="status">正在加载…</span>
+        <button id="trace-refresh" type="button" aria-label="刷新">↻</button>
+      </div>
+    </header>
+    <section id="turn-trace-filters" aria-label="筛选">
+      <label for="trace-phase">阶段</label>
+      <select id="trace-phase">
+        <option value="">全部</option>
+        <option value="chat">对话</option>
+        <option value="inner">内心/外联</option>
+        <option value="extraction">记忆抽取</option>
+      </select>
+      <label for="trace-limit">条数</label>
+      <input id="trace-limit" type="number" min="1" max="500" value="80">
+    </section>
+    <section id="turn-trace-body" aria-label="回看列表">
+      <div id="turn-trace-list" aria-label="轮次列表"></div>
+      <div id="turn-trace-detail" aria-label="单轮详情" hidden></div>
+    </section>
+    <p id="turn-trace-notice" role="status" aria-live="polite"></p>
+  </main>
+  <noscript>请启用 JavaScript。</noscript>
+</body>
+</html>

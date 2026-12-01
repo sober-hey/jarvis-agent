@@ -1,0 +1,68 @@
+{
+ "fetched_at": "2026-10-30T12:31:00+08:00",
+ "samples": [
+  {
+   "file": "openrouter_models.json",
+   "url": "https://openrouter.ai/api/v1/models",
+   "original_bytes": 768366,
+   "original_sha256": "14ccfdad994bcf2151fd933ee4d7005a266165d318a4a6835cc7df47579fd230",
+   "transform": "只保留 data 前 3 条真实模型条目，其余字段原样"
+  },
+  {
+   "file": "artificialanalysis_leaderboard.html",
+   "url": "https://artificialanalysis.ai/leaderboards/models",
+   "original_bytes": 1900842,
+   "original_sha256": "6fa12ff93bfe5de284ca5d43cb7832d2e04890fbb55e23dd0620e6a737368a9c",
+   "transform": "从 RSC chunk 里取 initialModels（真实 274 条）保留 4 条（3 条有智力指数 + 1 条为 null），重新封成 push chunk"
+  },
+  {
+   "file": "swebench_leaderboard.html",
+   "url": "https://www.swebench.com/",
+   "original_bytes": 2392125,
+   "original_sha256": "c862011a4ee1d1a7199fad6ca0905fa5c64f58216f7217ac1eddf37f28788433",
+   "transform": "保留第 1 个榜单（Multilingual）前 3 条结果，per_instance_details 截到 2 条"
+  },
+  {
+   "file": "aider_polyglot.html",
+   "url": "https://aider.chat/docs/leaderboards/",
+   "original_bytes": 569855,
+   "original_sha256": "cea6cab3ac65e4d41cce072fcac5540497d757b3a6f72d997b7c3607b44c470e",
+   "transform": "保留 polyglot 榜前 3 行（含各自的 details 明细行，含 Dirname 日期）"
+  },
+  {
+   "file": "deepseek_pricing.html",
+   "url": "https://api-docs.deepseek.com/zh-cn/quick_start/pricing",
+   "original_bytes": 26182,
+   "original_sha256": "556097caba8adfeeed6455714bffd731c7f60db520fcee06a922eba5840663a3",
+   "transform": "整页原样保留（26KB 文档页）"
+  },
+  {
+   "file": "minimax_pricing.html",
+   "url": "https://platform.minimax.cn/docs/pricing/overview",
+   "original_bytes": 320325,
+   "original_sha256": "f6e97c72c3e66955aaa3f91df56be02ea582892cd35214c3ba9927ab8f6f8c3c",
+   "transform": "保留含「输入价格」的 3 张真实价格表（整页 320KB 的其余部分丢弃）"
+  },
+  {
+   "file": "search_news.json",
+   "url": "https://www.so.com/s?q=<query>（360 搜索，经 packaging/search.py）",
+   "original_bytes": 3984,
+   "original_sha256": "aa41da7dc0cf9027a021a8b6a7c73e1576622ba8bf7b17599069609b36a1ed2c",
+   "transform": "search.search() 原始返回（10 条，含 title/url/snippet）"
+  },
+  {
+   "file": "jsdelivr_livebench_listing.json",
+   "url": "https://data.jsdelivr.com/v1/packages/gh/LiveBench/livebench.github.io@main?structure=flat",
+   "original_bytes": 6890,
+   "original_sha256": "d45b6991448b6d6e887b8837d435b7e5d8b01a2bedb165b2a27c5ca2a6fd552d",
+   "transform": "只保留 /public/table_*.csv 与 categories.json 条目"
+  },
+  {
+   "file": "livebench_table_2026_06_25.csv",
+   "url": "https://cdn.jsdelivr.net/gh/LiveBench/livebench.github.io@main/public/table_2026_06_25.csv",
+   "original_bytes": 4902,
+   "original_sha256": "f0330164423abf9803631fc5b2f2b5427f17c0161c12e15021bb0f9781d2afa8",
+   "transform": "保留表头与前 4 个模型行"
+  }
+ ]
+}

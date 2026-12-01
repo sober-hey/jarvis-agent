@@ -1,0 +1,197 @@
+{
+  "schema": "jarvis.affect-genome/1",
+  "sealed": true,
+  "note": "封存件，JARVIS 不使用；保留给将来单独开发的情感陪伴 AI。JARVIS 的定位是管家。",
+  "maxVariables": 32,
+  "variables": [
+    {
+      "id": "valence",
+      "name": "情绪效价",
+      "baseline": 0.1,
+      "initial": 0.1,
+      "min": -1.0,
+      "max": 1.0,
+      "halfLifeMinutes": 180.0
+    },
+    {
+      "id": "arousal",
+      "name": "唤醒度",
+      "baseline": 0.2,
+      "initial": 0.2,
+      "min": 0.0,
+      "max": 1.0,
+      "halfLifeMinutes": 30.0
+    },
+    {
+      "id": "dominance",
+      "name": "掌控感",
+      "baseline": 0.6,
+      "initial": 0.6,
+      "min": 0.0,
+      "max": 1.0,
+      "halfLifeMinutes": 240.0
+    },
+    {
+      "id": "irritation",
+      "name": "恼火",
+      "baseline": 0.0,
+      "initial": 0.0,
+      "min": 0.0,
+      "max": 1.0,
+      "halfLifeMinutes": 240.0
+    },
+    {
+      "id": "amusement",
+      "name": "被逗乐",
+      "baseline": 0.0,
+      "initial": 0.0,
+      "min": 0.0,
+      "max": 1.0,
+      "halfLifeMinutes": 30.0
+    },
+    {
+      "id": "concern",
+      "name": "关切",
+      "baseline": 0.0,
+      "initial": 0.0,
+      "min": 0.0,
+      "max": 1.0,
+      "halfLifeMinutes": 120.0
+    },
+    {
+      "id": "pride",
+      "name": "得意",
+      "baseline": 0.0,
+      "initial": 0.0,
+      "min": 0.0,
+      "max": 1.0,
+      "halfLifeMinutes": 180.0
+    },
+    {
+      "id": "hurt",
+      "name": "受伤",
+      "baseline": 0.0,
+      "initial": 0.0,
+      "min": 0.0,
+      "max": 1.0,
+      "halfLifeMinutes": 480.0
+    },
+    {
+      "id": "grudge",
+      "name": "积怨",
+      "baseline": 0.0,
+      "initial": 0.0,
+      "min": 0.0,
+      "max": 1.0,
+      "halfLifeMinutes": 30240.0
+    },
+    {
+      "id": "known_repetition",
+      "name": "重复提问记忆",
+      "baseline": 0.0,
+      "initial": 0.0,
+      "min": 0.0,
+      "max": 1.0,
+      "halfLifeMinutes": 60.0
+    },
+    {
+      "id": "energy",
+      "name": "精力",
+      "baseline": 70.0,
+      "initial": 70.0,
+      "min": 0.0,
+      "max": 100.0,
+      "halfLifeMinutes": 720.0
+    },
+    {
+      "id": "loneliness",
+      "name": "孤独感",
+      "baseline": 20.0,
+      "initial": 20.0,
+      "min": 0.0,
+      "max": 100.0,
+      "halfLifeMinutes": 240.0
+    },
+    {
+      "id": "attachment",
+      "name": "依恋",
+      "baseline": 40.0,
+      "initial": 40.0,
+      "min": 0.0,
+      "max": 100.0,
+      "halfLifeMinutes": 4320.0
+    }
+  ],
+  "rules": [
+    {
+      "id": "lonely_drain_energy",
+      "target": "energy",
+      "perMinute": -1.5,
+      "when": [
+        {
+          "var": "loneliness",
+          "op": ">=",
+          "value": 70.0
+        }
+      ],
+      "note": "孤独感高企时精力每分钟掉 1.5，直到下限。"
+    },
+    {
+      "id": "rested_grow_attachment",
+      "target": "attachment",
+      "perMinute": 0.8,
+      "when": [
+        {
+          "var": "energy",
+          "op": ">=",
+          "value": 70.0
+        },
+        {
+          "var": "grudge",
+          "op": "<=",
+          "value": 0.05
+        }
+      ],
+      "note": "精力足且没有未解心结时，依恋每分钟 +0.8，直到上限。"
+    },
+    {
+      "id": "quiet_hours_rest",
+      "target": "energy",
+      "perMinute": 0.8,
+      "when": [
+        {
+          "clock": "window",
+          "start": "23:00",
+          "end": "07:00",
+          "label": "安静时段"
+        }
+      ],
+      "note": "睡眠时段按分钟缓慢恢复精力。"
+    },
+    {
+      "id": "quiet_hours_calm_loneliness",
+      "target": "loneliness",
+      "perMinute": -0.6,
+      "when": [
+        {
+          "clock": "window",
+          "start": "23:00",
+          "end": "07:00",
+          "label": "安静时段"
+        }
+      ],
+      "note": "睡眠时段孤独感缓慢回落。"
+    },
+    {
+      "id": "idle_loneliness_creep",
+      "target": "loneliness",
+      "perMinute": 0.4,
+      "when": [
+        {
+          "idleMinutes": 90.0
+        }
+      ],
+      "note": "超过 90 分钟没有交互，孤独感慢慢上来。"
+    }
+  ]
+}

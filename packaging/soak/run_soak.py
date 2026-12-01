@@ -608,7 +608,6 @@ def daemon_worker(options: Record) -> int:
         class Source(original_source):
             def poll(self, store: Any, since: Any = None) -> Any:
                 from datetime import UTC, datetime
-
                 bucket = int(clock() // 15)
                 return super().poll(store, since) + [
                     self.event(
@@ -817,6 +816,21 @@ def reserve_port() -> int:
     with socket.socket() as reservation:
         reservation.bind(("127.0.0.1", 0))
         return int(reservation.getsockname()[1])
+
+
+def should_discard_raw_evidence(
+    checks: dict[str, bool], *, error_type_present: bool, survivors: list[int]
+) -> bool:
+    """SURF-002 (AUDIT_COWORK_20261023): the real data root (daemon.db,
+    mind.db, full supervisor.log) and the code snapshot used for a soak run
+    are only safe to delete once the run has actually demonstrated success --
+    not merely "the supervisor process tree happened to exit cleanly". A run
+    that fails one of its own checks (e.g. a fault was not recovered from) is
+    exactly the case where that raw state is needed for root-cause analysis;
+    deleting it unconditionally on clean process exit (the previous behavior)
+    destroyed the only evidence of what the failure actually looked like.
+    """
+    return not survivors and not error_type_present and all(checks.values())
 
 
 def run(args: argparse.Namespace) -> Record:
@@ -1097,9 +1111,18 @@ def run(args: argparse.Namespace) -> Record:
             shutil.copyfile(diagnostics, evidence / diagnostics.name)
         result["supervisor_diagnostics"] = diagnostics.is_file()
         # Do not delete live process working trees: failed cleanup is explicit.
-        if not survivors:
+        # See should_discard_raw_evidence's docstring for why "ok" now gates
+        # this in addition to "no survivors" (SURF-002).
+        if should_discard_raw_evidence(
+            result["checks"], error_type_present="error_type" in result, survivors=survivors
+        ):
             shutil.rmtree(snapshot)
             shutil.rmtree(parent)
+        else:
+            result["raw_evidence_retained"] = {
+                "snapshot": str(snapshot),
+                "data_parent": str(parent),
+            }
         result["checks"]["snapshot_removed"] = not snapshot.exists()
         result["checks"]["data_removed"] = not parent.exists()
         for signum, previous in previous_signals.items():
@@ -1229,7 +1252,19 @@ def main() -> int:
     except (OSError, ValueError) as exc:
         print(json.dumps({"error_type": type(exc).__name__}))
         return 2
-    print(json.dumps({"ok": result["ok"], "evidence_dir": str(args.evidence_dir)}))
+    report = {"ok": result["ok"], "evidence_dir": str(args.evidence_dir)}
+    if "raw_evidence_retained" in result:
+        # SURF-002: failed (or unclean-exit) runs keep the real data/snapshot
+        # directories instead of deleting them; print the path so the
+        # operator does not have to go spelunking through result["checks"]
+        # in RESULTS.json to find out they still exist.
+        report["raw_evidence_retained"] = result["raw_evidence_retained"]
+        print(
+            "soak run did not clean up; raw evidence kept at: "
+            + json.dumps(result["raw_evidence_retained"]),
+            file=sys.stderr,
+        )
+    print(json.dumps(report))
     return 0 if result["ok"] else 1
 
 

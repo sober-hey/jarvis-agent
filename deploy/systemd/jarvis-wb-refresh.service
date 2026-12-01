@@ -1,0 +1,28 @@
+[Unit]
+Description=JARVIS WorkBuddy 令牌续期（access<7 天或 refresh<20 天时刷新，失败发邮件）
+Documentation=file:///opt/jarvis/docs/workbuddy-pool.md
+After=network-online.target
+Wants=network-online.target
+# 账号库或脚本没部署时不要空转报错：明确跳过，等部署完自然开始生效。
+ConditionPathExists=/etc/jarvis/wb-accounts.json
+ConditionPathExists=/opt/jarvis/packaging/wb_refresh.py
+
+[Service]
+Type=oneshot
+User=jarvis
+Group=jarvis
+WorkingDirectory=/opt/jarvis
+# 与其它 worker 一样不抢 CPU：续期是一次短 HTTP 请求。
+Nice=15
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=JARVIS_WB_ACCOUNTS=/etc/jarvis/wb-accounts.json
+Environment=JARVIS_WB_REFRESH_LOCK=/var/lib/jarvis/loop-data/company/wb-refresh.lock
+ExecStart=/opt/jarvis/.venv/bin/python -B /opt/jarvis/packaging/wb_refresh.py
+# 四个号各一次刷新 + 最多两封邮件，300 秒足够；卡住就失败交给下一次。
+TimeoutStartSec=300
+# 只有这两处需要写：账号文件（原子替换）与冷却/锁目录。
+ProtectSystem=strict
+ReadWritePaths=/etc/jarvis /var/lib/jarvis/loop-data/company
+PrivateTmp=true
+NoNewPrivileges=true

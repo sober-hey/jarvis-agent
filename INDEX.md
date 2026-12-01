@@ -27,6 +27,7 @@
 | `public-repo/` | 开源镜像（独立 git 仓库，推到 GitHub；**仅本机**，不进主仓库 git） | 同步：`scripts/sync_public.sh` |
 | `_backups/` | 本机备份 tarball（**仅本机**） | 校验和见其中的 `SHA256SUMS` |
 | `.hermes/plans/` | 早期「如何使用 JARVIS」的方案草稿（**仅本机**） | 历史参考，别当规格 |
+| `优秀项目借鉴/` | 外部开源项目源码包：nanoMuse（GPL-3.0）、GDDXX-Jarvis（MIT），借鉴对照用（**仅本机**，不进 git） | 结论：`docs/research/nanomuse_gddxx_research.md` |
 
 ## 二、文档目录（`docs/`）
 
@@ -109,6 +110,7 @@ dirs:
   .runs_01/: 历史运行数据（4G，不进 git）
   public-repo/: 开源镜像（独立 git 仓库）
   _backups/: 本机备份 tarball
+  优秀项目借鉴/: 外部参考开源项目源码（nanoMuse、GDDXX-Jarvis），仅本机
 external_required:
   - components/agent_engine/upstream（第三方 MIT 代码，需自行获取）
   - ~/.jarvis/config.json 与 ~/.jarvis/api.key（模型配置与密钥）

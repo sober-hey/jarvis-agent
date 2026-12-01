@@ -1,14 +1,19 @@
 import importlib.util
 import json
-from pathlib import Path
-import sqlite3
-import tempfile
 import os
+import sqlite3
 import stat
-from unittest.mock import patch
+import tempfile
 import unittest
+from datetime import UTC
+from pathlib import Path
+from unittest.mock import patch
 
-SCRATCH = Path("/Volumes/扩展硬盘/hermes/.hermes/cache/scratch/wave2-cognition/research-tests")
+SCRATCH = (
+    Path(os.environ.get("TMPDIR") or tempfile.gettempdir())
+    / "jarvis-test-wave2-cognition"
+    / "research-tests"
+)
 SCRATCH.mkdir(parents=True, exist_ok=True)
 
 
@@ -335,9 +340,9 @@ class SelfEvaluationTests(unittest.TestCase):
         return module.CitationStore.__new__(module.CitationStore).self_evaluate()
 
     def test_metadata_schema_identity_and_utc_timestamp(self):
-        from datetime import datetime, timezone
+        from datetime import datetime
 
-        before = datetime.now(timezone.utc)
+        before = datetime.now(UTC)
         report = self.evaluate()
         self.assertEqual(
             set(report),
@@ -363,14 +368,13 @@ class SelfEvaluationTests(unittest.TestCase):
         self.assertIsNotNone(stamp.tzinfo)
         self.assertEqual(stamp.utcoffset().total_seconds(), 0)
         self.assertLessEqual(before, stamp)
-        self.assertLessEqual(stamp, datetime.now(timezone.utc))
+        self.assertLessEqual(stamp, datetime.now(UTC))
 
     def test_metadata_never_reads_credentials_database_or_network(self):
-        from unittest.mock import patch
-
         # Import first, then deny file, database and network boundaries. The
         # instance has no attributes, so even reading data_root would fail.
         import importlib
+        from unittest.mock import patch
 
         importlib.import_module("citations")
         with (

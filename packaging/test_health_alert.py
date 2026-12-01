@@ -2,18 +2,18 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
 import os
-from pathlib import Path
 import tempfile
 import unittest
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from unittest.mock import patch
 
+import product_home
 from health_alert import HealthAlertManager
 from health_rules import HealthAlert
 from knowledge_graph import KnowledgeGraph
 from test_vision import assert_evaluation
-import product_home
 
 
 class HealthAlertTests(unittest.TestCase):
@@ -46,11 +46,12 @@ class HealthAlertTests(unittest.TestCase):
             )
             for severity in ("critical", "warning", "info")
         ]
-        advice = self.manager.process_alerts(alerts)
-        self.assertEqual(len(advice), 3)
-        self.assertTrue(all(text.startswith("Sir，") for text in advice))
+        node_ids = self.manager.process_alerts(alerts)
+        self.assertEqual(len(node_ids), 3)
+        self.assertTrue(all(isinstance(identity, str) and identity for identity in node_ids))
         nodes = self.graph.get_all_nodes()
         self.assertEqual(len(nodes), 3)
+        self.assertEqual({n["id"] for n in nodes}, set(node_ids))
         self.assertEqual({n["node_type"] for n in nodes}, {"health_event"})
         rows = self.manager.mind.entries(category="health_alert", limit=10)
         self.assertEqual(len(rows), 1)
@@ -86,14 +87,15 @@ class HealthAlertTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.manager._normalize(42)
 
-    def test_report_is_bounded_and_does_not_write(self):
+    def test_report_facts_are_bounded_structured_and_do_not_write(self):
         before = self.manager.mind.entries(category="health_alert", limit=10)
-        report = self.manager.generate_health_report(
+        facts = self.manager.report_facts(
             {"summary": "合成状态" * 100}, [dict(severity="critical", metric="sleep")]
         )
-        self.assertLessEqual(len(report), 200)
-        self.assertTrue(report.startswith("Sir，"))
-        self.assertIn("sleep", report)
+        self.assertLessEqual(len(facts["analyzer_status"]), 200)
+        self.assertEqual(facts["critical_metrics"], ["sleep"])
+        self.assertTrue(facts["non_diagnostic"])
+        self.assertEqual(facts["alert_count"], 1)
         self.assertEqual(self.manager.mind.entries(category="health_alert", limit=10), before)
         self.assertEqual(self.graph.get_all_nodes(), [])
 
@@ -104,6 +106,25 @@ class HealthAlertTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 self.manager.process_alerts([dict(severity="critical", metric="sleep")])
         self.assertEqual(self.manager.mind.entries(category="health_alert", limit=10), [])
+
+    def test_process_alerts_uses_bounded_incremental_linking_not_whole_graph(self):
+        """Audit MEM-005: the alert hot path must never call auto_link()."""
+        with (
+            patch.object(self.graph, "auto_link") as whole_graph,
+            patch.object(
+                self.graph, "auto_link_nodes", wraps=self.graph.auto_link_nodes
+            ) as incremental,
+        ):
+            node_ids = self.manager.process_alerts(
+                [dict(severity="warning", metric="sleep", message="m")]
+            )
+        whole_graph.assert_not_called()
+        incremental.assert_called_once_with(node_ids)
+
+    def test_process_alerts_with_no_alerts_skips_linking_entirely(self):
+        with patch.object(self.graph, "auto_link_nodes") as incremental:
+            self.assertEqual(self.manager.process_alerts([]), [])
+        incremental.assert_not_called()
 
 
 if __name__ == "__main__":

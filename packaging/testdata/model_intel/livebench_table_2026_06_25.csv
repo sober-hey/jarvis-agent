@@ -1,0 +1,5 @@
+model,AMPS_Hard,code_completion,code_generation,connections,consecutive_events,integrals_with_game,javascript,logic_with_navigation,math_comp,olympiad,paraphrase,plot_unscrambling,python,simplify,spatial,story_generation,summarize,tablejoin,tablereformat,theory_of_mind,typescript,typos,zebra_puzzle
+claude-opus-4-5-20251101-thinking-64k-high-effort,99.0,80.435,78.873,99.333,79.363,78.0,59.091,68.0,95.098,89.458,65.667,66.45,40.0,54.95,96.0,65.85,63.717,45.923,98.039,78.846,20.0,78.0,77.5
+claude-opus-4-6-thinking-auto-high-effort,97.0,76.087,80.282,99.333,63.467,73.0,63.636,80.0,95.098,92.17,62.817,66.476,50.0,59.15,98.0,66.133,65.15,48.173,98.039,82.692,33.333,84.0,94.0
+claude-opus-4-7-xhigh-effort,98.0,78.261,85.915,92.333,89.521,84.0,63.636,70.0,98.039,91.376,65.767,61.409,45.0,65.5,100.0,69.4,66.283,47.231,98.039,80.769,43.333,80.0,98.0
+claude-opus-4-8-xhigh-effort,98.0,78.261,80.282,97.833,89.205,95.0,68.182,82.0,97.059,91.207,69.917,70.419,60.0,70.517,98.0,74.5,74.55,47.788,98.039,78.846,40.0,76.0,100.0

@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-from contextlib import ExitStack
-from datetime import datetime
 import importlib
 import inspect
 import json
+import unittest
+from contextlib import ExitStack
+from datetime import datetime
 from types import ModuleType
 from typing import Any, cast
-import unittest
 from unittest.mock import patch
 
 MODULES = ("avatar_signals", "avatar_stream", "web_server", "verify_avatar_web")

@@ -984,6 +984,7 @@ class VoiceLiveTests(unittest.TestCase):
                     config_file=config,
                     key_fd=read_fd,
                     data_dir=root / "data",
+                    port=0,
                     test_local_port=provider.server_port,
                 )
             finally:

@@ -2,9 +2,9 @@
 
 import importlib.util
 import os
-from pathlib import Path
 import tempfile
 import unittest
+from pathlib import Path
 
 MODULE = Path(__file__).with_name("code_search.py")
 
@@ -102,10 +102,10 @@ class SearchTests(unittest.TestCase):
 
 class SelfEvaluationTests(unittest.TestCase):
     def test_module_hook_is_offline_and_describes_real_limits(self):
-        import builtins
         from contextlib import ExitStack
         from datetime import UTC, datetime, timedelta
         from unittest.mock import patch
+
         import code_search as module
 
         hook = getattr(module, "self_evaluate", None)

@@ -11,6 +11,7 @@ import json
 import socket
 from collections.abc import Iterator
 from dataclasses import dataclass
+from datetime import UTC
 from pathlib import Path
 from typing import Any, cast
 
@@ -96,7 +97,7 @@ def stream_via_socket(socket_path: str | Path, prompt: str) -> Iterator[StreamCh
 
 def self_evaluate():
     """Check stream response and NDJSON transport invariants without connecting."""
-    from datetime import datetime, timezone
+    from datetime import datetime
 
     checks = {
         "chunk_contract": all(
@@ -116,7 +117,7 @@ def self_evaluate():
         "improvement_directions": [
             "Add a local in-memory protocol fixture covering malformed and interrupted frames."
         ],
-        "last_evaluated_at": datetime.now(timezone.utc).isoformat(),
+        "last_evaluated_at": datetime.now(UTC).isoformat(),
         "checks": checks,
         "ok": all(checks.values()),
     }

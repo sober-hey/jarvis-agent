@@ -1,0 +1,64 @@
+{
+  "version": 1,
+  "rules": [
+    {
+      "name": "upstream-adopt",
+      "when_source": "github.upstream",
+      "when_types": [
+        "repo.updated"
+      ],
+      "backend": "company",
+      "to": "ceo",
+      "cwd": "/Volumes/扩展硬盘/软件开发/JARVIS/work/mac-local",
+      "access": "read",
+      "prompt": "只读事件 detail 里由主机读取的 draft 正文（带行号），只依据 draft 内容评估是否值得采纳；不要引用 policy、README、package.json 或其它仓库事实。输出：结论一句 + 三条带行号的依据 + 一条风险。",
+      "max_runs_per_day": 3,
+      "quiet_hours": "23:00-08:00"
+    },
+    {
+      "name": "task-smoke",
+      "when_source": "manual.k3_1",
+      "when_types": [
+        "task_smoke"
+      ],
+      "backend": "task",
+      "to": "worker",
+      "cwd": "/tmp",
+      "access": "read",
+      "prompt": "请直接输出这一行：K3.1 TaskPool 验收 OK",
+      "max_runs_per_day": 3
+    },
+    {
+      "name": "k0-disk-check",
+      "when_source": "manual.k3_1",
+      "when_types": [
+        "smoke"
+      ],
+      "backend": "k0",
+      "params": {
+        "kind": "sandbox.exec",
+        "params": {
+          "argv": [
+            "/bin/df",
+            "-h"
+          ]
+        }
+      },
+      "cwd": "/tmp",
+      "access": "read",
+      "prompt": "跑一次只读磁盘检查",
+      "max_runs_per_day": 3
+    },
+    {
+      "name": "delegation-smoke",
+      "backend": "delegation",
+      "prompt": "只回答四个字：委派验收通过。不要调用工具，不要解释。",
+      "parallel": 1,
+      "max_runs_per_day": 3,
+      "when_source": "manual.k3_1",
+      "when_types": [
+        "delegation_smoke"
+      ]
+    }
+  ]
+}

@@ -39,7 +39,7 @@ class DeviceState:
     def __post_init__(self) -> None:
         if type(self.device_id) is not str or not self.device_id.strip():
             raise ValueError("device_id must be nonempty")
-        if self.device_type not in ("watch", "iphone", "mac", "xiaoai"):
+        if self.device_type not in ("watch", "iphone", "mac", "xiaoai", "web"):
             raise ValueError("unknown device_type")
         for name in ("signal_strength", "recently_used", "normalized_doa_variance"):
             value = getattr(self, name)
@@ -67,7 +67,7 @@ def should_participate(device: DeviceState) -> bool:
 def _priority(device: DeviceState) -> int:
     if device.device_type == "watch" and device.wearing:
         return 0
-    return {"iphone": 1, "mac": 2, "xiaoai": 3, "watch": 4}[device.device_type]
+    return {"iphone": 1, "mac": 2, "web": 2, "xiaoai": 3, "watch": 4}[device.device_type]
 
 
 def _validate_unique(devices: list[DeviceState] | tuple[DeviceState, ...]) -> None:

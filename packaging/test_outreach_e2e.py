@@ -13,6 +13,7 @@ from typing import Any
 from unittest.mock import patch
 
 import daemon_wiring
+import outreach
 from jarvis_daemon import CST
 from test_chat_launcher import config
 from test_web_server import web
@@ -66,6 +67,33 @@ class ProactiveE2ETests(unittest.TestCase):
 
     def seed(self, wiring: daemon_wiring.Wiring) -> None:
         wiring.mind.ingest("tool_result", {"synthetic": True}, source="offline-evidence")
+
+    def test_imessage_adapter_fails_closed_unless_explicitly_configured(self) -> None:
+        """TASK-001: no recipient/script configured -> no real adapter at all."""
+        import outreach
+
+        with patch.object(outreach, "IMESSAGE_SIR", None):
+            unconfigured_root = self.root / "unconfigured"
+            unconfigured_root.mkdir(mode=0o700)
+            unconfigured = daemon_wiring.Wiring(
+                unconfigured_root, self.model, fixture=False, clock=lambda: self.now
+            )
+        self.assertNotIsInstance(
+            unconfigured.outreach.imessage_adapter, outreach.RealIMessageAdapter
+        )
+
+        script = self.root / "fake-im-send.py"
+        script.write_text("import json\nprint(json.dumps({'ok': True}))\n", encoding="utf-8")
+        with (
+            patch.object(outreach, "IMESSAGE_SIR", "+10000000000"),
+            patch.object(outreach, "IM_SEND_SCRIPT", script),
+        ):
+            configured_root = self.root / "configured"
+            configured_root.mkdir(mode=0o700)
+            configured = daemon_wiring.Wiring(
+                configured_root, self.model, fixture=False, clock=lambda: self.now
+            )
+        self.assertIsInstance(configured.outreach.imessage_adapter, outreach.RealIMessageAdapter)
 
     def test_mind_intent_reaches_one_timeline_draft_and_no_external_transport(self) -> None:
         wiring = self.wiring()
@@ -142,6 +170,9 @@ class ProactiveE2ETests(unittest.TestCase):
         self.assertEqual(len(self.calls), 2, "recovery must not repeat the thought model call")
 
     def test_model_failure_is_marked_in_timeline_and_draft(self) -> None:
+        import sqlite3
+        from contextlib import closing
+
         wiring = self.wiring()
         self.seed(wiring)
         wiring.think()
@@ -150,14 +181,28 @@ class ProactiveE2ETests(unittest.TestCase):
         def failed(_prompt: str) -> dict[str, Any]:
             raise OSError("fake failure")
 
+        original_raw_model = wiring.raw_model
         wiring.raw_model = failed
         wiring.dispatch()
         rows = daemon_wiring.launcher.read_timeline(self.root)
+        self.assertEqual(rows, [], "no delivery may be committed while the author cannot generate")
+        self.assertEqual(list((self.root / "outbox").glob("*.eml")), [])
+        with closing(sqlite3.connect(wiring.outreach.db_path)) as db:
+            intent_id = db.execute("SELECT id FROM intents").fetchone()[0]
+        self.assertEqual(wiring.outreach.intent_history(intent_id)[-1]["status"], "needs_author")
+
+        # Model render retries share the real budget's post-failure backoff plus
+        # the needs_author retry schedule (1/5/15/60 min, 63cf990f); advance the
+        # clock past the first step rather than mocking the budget itself.
+        self.now += outreach.NEEDS_AUTHOR_BACKOFF[0].total_seconds() + 1
+        wiring.raw_model = original_raw_model
+        wiring.dispatch()
+        rows = daemon_wiring.launcher.read_timeline(self.root)
         self.assertEqual(len(rows), 1)
-        self.assertTrue(rows[0]["generation_degraded"])
-        self.assertEqual(rows[0]["content"], rows[0]["reason"])
+        self.assertFalse(rows[0]["generation_degraded"])
+        self.assertNotEqual(rows[0]["content"], rows[0]["reason"])
         draft = next((self.root / "outbox").glob("*.eml")).read_text()
-        self.assertIn("X-JARVIS-Generation-Degraded: yes", draft)
+        self.assertNotIn("X-JARVIS-Generation-Degraded: yes", draft)
 
     def test_local_sse_streams_authoritative_timeline_and_rejects_cross_origin(self) -> None:
         server = web.DevServer(0, config(8000), "FAKE-test", self.root, 8000)
@@ -185,7 +230,12 @@ class ProactiveE2ETests(unittest.TestCase):
             self.assertIsNotNone(streamed)
             assert streamed is not None
             self.assertEqual(streamed["timeline_id"], wiring.timeline_id)
-            self.assertEqual(streamed["entries"], daemon_wiring.launcher.read_timeline(self.root))
+            # SSE 走 timeline_with_voice：assistant 行会多出 spoken/subtitle_zh/voice
+            # （语音部署加的展示字段，正文不变），预期按同一条通路生成。
+            self.assertEqual(
+                streamed["entries"],
+                web.timeline_with_voice(daemon_wiring.launcher.read_timeline(self.root)),
+            )
             other = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
             try:
                 other.request(
@@ -341,7 +391,9 @@ class ProactiveE2ETests(unittest.TestCase):
                     break
             payload = json.loads(next(line[6:] for line in lines if line.startswith("data: ")))
             self.assertEqual(payload["timeline_id"], timeline)
-            self.assertEqual(payload["entries"], rows)
+            # SSE 的 entries 是 timeline_with_voice(read_timeline)：assistant 行多出
+            # spoken/subtitle_zh/voice 三个展示字段，正文与行序不变。
+            self.assertEqual(payload["entries"], web.timeline_with_voice(rows))
         finally:
             connection.close()
             server.stop(timeout=3)

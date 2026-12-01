@@ -51,10 +51,13 @@ class ModelRegistry:
             "last_evaluated_at": datetime.now(UTC).isoformat(),
         }
 
-    def __init__(self, data_root: Path) -> None:
+    def __init__(self, data_root: Path, *, read_only: bool = False) -> None:
         self.data_root = Path(data_root)
-        self.data_root.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.db_path = self.data_root / "model_registry.db"
+        self.read_only = read_only
+        if read_only:
+            return
+        self.data_root.mkdir(parents=True, exist_ok=True, mode=0o700)
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             db.execute("""CREATE TABLE IF NOT EXISTS models (
@@ -101,14 +104,22 @@ class ModelRegistry:
 
     def _connect(self) -> sqlite3.Connection:
         # Create privately BEFORE SQLite opens it; reject symlinks and devices.
-        fd = os.open(self.db_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        read_only = self.read_only
+        flags = os.O_RDONLY if read_only else os.O_RDWR | os.O_CREAT
+        fd = os.open(self.db_path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
         try:
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode):
                 raise OSError("Model registry must be a regular file")
-            os.fchmod(fd, 0o600)
+            if read_only and (
+                info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) & 0o077
+            ):
+                raise OSError("Model registry must be private and owned by this user")
+            if not read_only:
+                os.fchmod(fd, 0o600)
             db = sqlite3.connect(
-                self.db_path.absolute().as_uri() + "?mode=rw", uri=True, timeout=30
+                self.db_path.absolute().as_uri() + ("?mode=ro" if read_only else "?mode=rw"),
+                uri=True, timeout=30,
             )
             try:
                 current = self.db_path.lstat()

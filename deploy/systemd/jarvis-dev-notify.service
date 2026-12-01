@@ -1,0 +1,6 @@
+[Unit]
+Description=JARVIS 自研任务没做完（blocked/exhausted）时经 iMessage 告诉 Sir
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/jarvis-dev-notify
+TimeoutStartSec=900

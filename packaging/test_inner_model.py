@@ -1,10 +1,10 @@
 """Offline adapter tests: fake credentials, mocked child, real local pipes only."""
 
-from pathlib import Path
 import json
 import os
-from types import SimpleNamespace
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import inner_model
@@ -139,6 +139,7 @@ class ModelEvaluationTests(unittest.TestCase):
         import builtins
         from datetime import datetime
         from unittest.mock import patch
+
         import inner_model as module
 
         self.assertTrue(callable(getattr(module, "self_evaluate", None)))

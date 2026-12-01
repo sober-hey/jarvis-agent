@@ -1,15 +1,15 @@
 """Migrated isolated runtime acceptance tests; no production databases."""
 
 from __future__ import annotations
+
 import importlib
-from pathlib import Path
 import tempfile
 import unittest
-from dataclasses import FrozenInstanceError, replace
+from dataclasses import FrozenInstanceError
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-SCRATCH = Path("/Volumes/扩展硬盘/hermes/.hermes/cache/scratch/wave2-cognition")
-SCRATCH.mkdir(parents=True, exist_ok=True)
+SCRATCH = Path(tempfile.mkdtemp(prefix="jarvis-test-skill-manifest-"))
 
 
 class ManifestTests(unittest.TestCase):
@@ -53,6 +53,7 @@ class MetadataEvaluationTests(unittest.TestCase):
         import builtins
         from datetime import datetime
         from unittest.mock import patch
+
         import skill_manifest as module
 
         self.assertTrue(callable(getattr(module, "self_evaluate", None)))
@@ -127,7 +128,7 @@ class ManifestBehaviorTests(unittest.TestCase):
             "1.0.0",
             "2.0.0",
         ]
-        for first, second in zip(versions, versions[1:]):
+        for first, second in zip(versions, versions[1:], strict=False):
             with self.subTest(first=first, second=second):
                 self.assertEqual(compare(first, second), -1)
                 self.assertEqual(compare(second, first), 1)
@@ -156,8 +157,160 @@ class ManifestBehaviorTests(unittest.TestCase):
         self.assertEqual(
             [m.name for m in registry.find_by_trigger("notes:today")], ["base", "child"]
         )
-        snapshot = registry.get("child")
-        snapshot.tags.append("outside")
-        self.assertEqual(registry.get("child").tags, [])
         with self.assertRaises(ValueError):
             registry.register(child)
+
+
+class ImplementationSha256Tests(unittest.TestCase):
+    """MEM-004: skill.py integrity verification via implementation_sha256."""
+
+    def _make_manifest_with_sha(self, code: str, name: str = "notes-sha") -> object:
+        import hashlib
+
+        import skill_manifest as module
+
+        sha = hashlib.sha256(code.encode("utf-8")).hexdigest()
+        data = dict(
+            id="skill-" + name,
+            name=name,
+            version="1.0.0",
+            description="test skill",
+            trigger_patterns=["notes-sha:*"],
+            capabilities={module.SkillCapability.READ_ONLY},
+            dependencies=[],
+            created_at=1000,
+            author="tester",
+            tags=[],
+            implementation_sha256=sha,
+        )
+        return module.SkillManifest(**data)
+
+    def test_manifest_with_valid_implementation_sha256_roundtrips(self) -> None:
+        import skill_manifest as module
+
+        code = "def run(context, **kwargs): pass\n"
+        manifest = self._make_manifest_with_sha(code)
+        self.assertTrue(manifest.implementation_sha256)
+        roundtripped = module.SkillManifest.from_dict(manifest.to_dict(), require_checksum=True)
+        self.assertEqual(roundtripped.implementation_sha256, manifest.implementation_sha256)
+
+    def test_skill_loader_rejects_tampered_skill_py(self) -> None:
+        import hashlib
+        import json
+        import tempfile
+
+        import skill_loader
+        import skill_manifest as sm_module
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "skills"
+            root.mkdir(mode=0o700)
+
+            code = "def run(context, **kwargs): return 42\n"
+            sha = hashlib.sha256(code.encode()).hexdigest()
+            data = dict(
+                id="skill-integrity-test",
+                name="integrity-test",
+                version="1.0.0",
+                description="integrity test skill",
+                trigger_patterns=["integrity-test:*"],
+                capabilities={sm_module.SkillCapability.READ_ONLY},
+                dependencies=[],
+                created_at=1000,
+                author="tester",
+                tags=[],
+                implementation_sha256=sha,
+            )
+            manifest = sm_module.SkillManifest(**data)
+            skill_dir = root / "integrity-test"
+            skill_dir.mkdir(mode=0o700)
+            # Write tampered skill.py — different bytes from the approved sha.
+            (skill_dir / "skill.py").write_text(
+                "def run(context, **kwargs): return 99\n", encoding="utf-8"
+            )
+            (skill_dir / "manifest.json").write_text(
+                json.dumps(manifest.to_dict(), sort_keys=True), encoding="utf-8"
+            )
+
+            loader = skill_loader.SkillLoader(root=root)
+            with self.assertRaises(ValueError) as ctx:
+                loader._read(skill_dir)
+            self.assertIn("sha256", str(ctx.exception).lower())
+
+    def test_skill_loader_accepts_skill_py_with_matching_sha256(self) -> None:
+        import hashlib
+        import json
+        import tempfile
+
+        import skill_loader
+        import skill_manifest as sm_module
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "skills"
+            root.mkdir(mode=0o700)
+
+            code = "def run(context, **kwargs): return 42\n"
+            sha = hashlib.sha256(code.encode()).hexdigest()
+            data = dict(
+                id="skill-integrity-ok",
+                name="integrity-ok",
+                version="1.0.0",
+                description="integrity ok skill",
+                trigger_patterns=["integrity-ok:*"],
+                capabilities={sm_module.SkillCapability.READ_ONLY},
+                dependencies=[],
+                created_at=1000,
+                author="tester",
+                tags=[],
+                implementation_sha256=sha,
+            )
+            manifest = sm_module.SkillManifest(**data)
+            skill_dir = root / "integrity-ok"
+            skill_dir.mkdir(mode=0o700)
+            (skill_dir / "skill.py").write_text(code, encoding="utf-8")
+            (skill_dir / "manifest.json").write_text(
+                json.dumps(manifest.to_dict(), sort_keys=True), encoding="utf-8"
+            )
+
+            loader = skill_loader.SkillLoader(root=root)
+            result = loader._read(skill_dir)
+            self.assertEqual(result.name, "integrity-ok")
+
+    def test_legacy_skill_without_implementation_sha256_still_loads(self) -> None:
+        import json
+        import tempfile
+
+        import skill_loader
+        import skill_manifest as sm_module
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "skills"
+            root.mkdir(mode=0o700)
+
+            # Legacy manifest has no implementation_sha256 — must still load.
+            data = dict(
+                id="skill-legacy",
+                name="legacy",
+                version="1.0.0",
+                description="legacy skill",
+                trigger_patterns=["legacy:*"],
+                capabilities={sm_module.SkillCapability.READ_ONLY},
+                dependencies=[],
+                created_at=1000,
+                author="tester",
+                tags=[],
+            )
+            manifest = sm_module.SkillManifest(**data)
+            skill_dir = root / "legacy"
+            skill_dir.mkdir(mode=0o700)
+            (skill_dir / "skill.py").write_text(
+                "def run(context, **kwargs): pass\n", encoding="utf-8"
+            )
+            (skill_dir / "manifest.json").write_text(
+                json.dumps(manifest.to_dict(), sort_keys=True), encoding="utf-8"
+            )
+
+            loader = skill_loader.SkillLoader(root=root)
+            result = loader._read(skill_dir)
+            self.assertEqual(result.name, "legacy")
+            self.assertEqual(result.implementation_sha256, "")

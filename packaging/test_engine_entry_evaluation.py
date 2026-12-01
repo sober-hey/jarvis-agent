@@ -1,8 +1,9 @@
 """Engine hook checks static isolation policy without invoking self_test."""
 
-from pathlib import Path
 import unittest
+from pathlib import Path
 from unittest.mock import patch
+
 from test_ops_self_evaluation import evaluate
 
 

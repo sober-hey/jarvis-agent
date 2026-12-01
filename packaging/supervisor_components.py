@@ -10,6 +10,7 @@ import signal
 import sys
 import time
 from dataclasses import dataclass, field
+from datetime import UTC
 from pathlib import Path
 from typing import Any, cast
 from urllib.parse import urlsplit
@@ -32,6 +33,11 @@ class Restart:
     crash_limit: int = 5
     crash_window: float = 120
     stable_after: float = 120
+    # ENG-007: circuit_open used to be terminal (no path back to backoff).
+    # After this many seconds the supervisor gives the component exactly one
+    # half-open retry; success clears the circuit, failure resumes normal
+    # exponential backoff instead of reopening immediately.
+    circuit_reset_after: float = 300
 
 
 @dataclass(frozen=True)
@@ -83,6 +89,7 @@ def load_components(path: Path) -> tuple[Component, ...]:
             component.restart.max_delay,
             component.restart.crash_window,
             component.restart.stable_after,
+            component.restart.circuit_reset_after,
             component.stop_timeout,
         )
         if (
@@ -180,7 +187,7 @@ def default_components(
 def self_evaluate() -> dict[str, object]:
     """Inspect actual dataclass defaults; never build components or probe IO."""
     from dataclasses import asdict
-    from datetime import datetime, timezone
+    from datetime import datetime
 
     health = Health("heartbeat", "/jarvis-evaluation-not-created")
     restart = Restart()
@@ -198,6 +205,7 @@ def self_evaluate() -> dict[str, object]:
                 restart.max_delay,
                 restart.crash_window,
                 restart.stable_after,
+                restart.circuit_reset_after,
             )
         ),
     }
@@ -212,7 +220,7 @@ def self_evaluate() -> dict[str, object]:
             "Default factory builds web and resident daemon argv; evaluation neither calls the factory nor probes health.",
         ],
         "improvement_directions": ["Unify direct constructor and manifest lifecycle validation."],
-        "last_evaluated_at": datetime.now(timezone.utc).isoformat(),
+        "last_evaluated_at": datetime.now(UTC).isoformat(),
         "health_policy": health_policy,
         "restart_policy": asdict(restart),
         "checks": checks,

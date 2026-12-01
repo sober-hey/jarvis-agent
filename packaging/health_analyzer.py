@@ -14,16 +14,17 @@ fallback, not HealthKit's proprietary source-priority deduplication.
 
 from __future__ import annotations
 
-from contextlib import closing
-from datetime import date as Date, datetime, timedelta
 import json
 import math
 import os
-from pathlib import Path
 import sqlite3
 import statistics
 import tempfile
-from typing import Any, TYPE_CHECKING
+from contextlib import closing
+from datetime import date as Date
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     import pandas as pd
@@ -133,7 +134,7 @@ class HealthAnalyzer:
 
     def self_evaluate(self) -> dict[str, Any]:
         """Describe analytical gaps without reading health data or diagnosing."""
-        from datetime import UTC
+        from datetime import UTC, datetime
 
         return {
             "module": "health_analyzer",

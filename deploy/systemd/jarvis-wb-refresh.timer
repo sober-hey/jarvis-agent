@@ -1,0 +1,13 @@
+[Unit]
+Description=每 6 小时检查一次 WorkBuddy 账号令牌（到期前续期）
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=6h
+# 机器停机错过的那次，开机后补一次。
+Persistent=true
+AccuracySec=5min
+Unit=jarvis-wb-refresh.service
+
+[Install]
+WantedBy=timers.target

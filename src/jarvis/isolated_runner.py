@@ -2,6 +2,9 @@
 
 Standalone fresh-exec experiment, never wired to Worker or self-evolution.
 Same UID is NOT an OS sandbox: manifests are declarations, not syscall filters.
+On Linux with bubblewrap the worker additionally runs with the host read-only,
+only its private temp directory writable and no network; without bwrap (or on
+macOS) that boundary is absent and the paragraph below still applies.
 Only trusted offline fixtures may opt in; hostile generated code requires an
 approved OS/container boundary. No ApprovalGate/AutonomyController bypass grant.
 """
@@ -172,7 +175,7 @@ class IsolatedRunner:
                 raise ValueError("request exceeds 1 MiB limit")
             request.write_bytes(serialized)
             process = subprocess.Popen(
-                [sys.executable, "-I", "-c", bootstrap, str(request)],
+                _os_boundary([sys.executable, "-I", "-c", bootstrap, str(request)], tmp),
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -206,6 +209,35 @@ class IsolatedRunner:
                 float(cast(float | int, memory)) if type(memory) in (float, int) else None,
                 failure or (None if success else str(error)),
             )
+
+
+def _os_boundary(argv: list[str], writable: str) -> list[str]:
+    """Wrap argv in bubblewrap on Linux: host read-only, ``writable`` bound, no network."""
+    bwrap = "/usr/bin/bwrap"
+    if not sys.platform.startswith("linux") or not Path(bwrap).is_file():
+        return argv
+    tmp = str(Path(writable).resolve())
+    return [
+        bwrap,
+        "--ro-bind",
+        "/",
+        "/",
+        "--dev",
+        "/dev",
+        "--unshare-pid",
+        "--proc",
+        "/proc",
+        "--unshare-net",
+        "--die-with-parent",
+        "--new-session",
+        "--bind",
+        tmp,
+        tmp,
+        "--chdir",
+        tmp,
+        "--",
+        *argv,
+    ]
 
 
 def _collect(

@@ -18,16 +18,18 @@ import importlib
 import inspect
 import io
 import json
+import logging
 import os
 import re
 import signal
-import subprocess
 import stat
-import time
+import subprocess
 import sys
 import sysconfig
 import tempfile
-from collections.abc import Callable
+import time
+from collections.abc import Callable, Mapping
+from datetime import UTC
 from pathlib import Path
 from types import ModuleType, TracebackType
 from typing import Any, Literal, Protocol, cast
@@ -97,10 +99,24 @@ class AgentFactory(Protocol):
 
 PROJECT = Path(__file__).resolve().parents[1]
 VENDOR = PROJECT / "components/agent_engine/upstream"
-VENV = PROJECT / "packaging/runtime/engine-venv"
+VENV = (PROJECT / "packaging/runtime/engine-venv").resolve()
 PYTHON = VENV / "bin/python3"
 RUNS = PROJECT / ".runs_01/b01-engine-construct-20261014"
 COMMIT = "d97007c32d6340f7ba79ac1dfb5773cc00846448"
+
+# Incident 2026-11-14: an in-process import wrote five ``.pyc`` files into the
+# vendored tree, the fixed manifest stopped matching, and every dialogue turn died
+# inside ``verify_vendor`` for hours. So: nothing that imports this module writes
+# bytecode (the engine child already runs ``-I -S -B``), and ``verify_vendor``
+# repairs a tree someone else polluted (see ``_sweep_bytecode``).
+#
+# An audit hook that *refused* writes inside the tree was prototyped and dropped:
+# six adversarial rounds each found another syscall shape to cover (dir_fd on open,
+# dst_dir_fd on rename, os.link, bytes paths), and raising from an audit hook can
+# turn a cache-write attempt into a failed import — straight back into the outage
+# this work exists to prevent. A repair path that can not break imports is worth
+# more here than an enforcement path that can.
+sys.dont_write_bytecode = True
 HOST = Path("/Volumes/扩展硬盘/hermes")
 
 
@@ -109,7 +125,7 @@ def inside(path: Path, root: Path) -> bool:
 
 
 def interpreter_check() -> None:
-    if sys.version_info[:2] != (3, 14) or Path(sys.prefix).resolve() != VENV:
+    if sys.version_info[:2] != (3, 14) or Path(sys.prefix).resolve() != VENV.resolve():
         raise RuntimeError(
             "Requires product Python 3.14 in packaging/runtime/engine-venv; no fallback"
         )
@@ -130,26 +146,207 @@ def interpreter_check() -> None:
 VENDOR_RECEIPT_TTL = 3600.0
 VENDOR_RECEIPT_NAME = "vendor-receipt.json"
 
+# macOS Finder writes these into any folder it opens, and the vendor tree sits on an
+# external disk that gets browsed. On 2026-10-23 two `.DS_Store` files appeared there
+# and every model call was refused until they were removed. They are never imported
+# or executed, so they are left out of the integrity hash. Anything Python can load
+# -- notably `__pycache__/*.pyc`, which `-B` does not stop it from *reading* -- is
+# still counted and therefore still refused. Because a stray `.pyc` is derived and
+# not authored, a mismatch of that shape is repaired by deleting the bytecode and
+# re-hashing once (see `_sweep_bytecode`), instead of refusing to start forever.
+_FINDER_METADATA_NAMES = frozenset({".DS_Store"})
+_FINDER_METADATA_PREFIX = "._"  # AppleDouble resource forks on non-HFS volumes
+_MISMATCH_HINT_LIMIT = 5
+
+
+def _is_finder_metadata(path: Path) -> bool:
+    name = path.name
+    return name in _FINDER_METADATA_NAMES or name.startswith(_FINDER_METADATA_PREFIX)
+
+
+def _vendor_files() -> list[Path]:
+    files: list[Path] = []
+    for path in sorted(VENDOR.rglob("*")):
+        if path.is_symlink():
+            raise RuntimeError("Vendor symbolic links are forbidden")
+        if path.is_file() and not _is_finder_metadata(path):
+            files.append(path)
+    return files
+
+
+_BYTECODE_SUFFIXES = (".pyc", ".pyo")
+_BYTECODE_DIR_NAME = "__pycache__"
+_SAFE_NAME = re.compile(r"[A-Za-z0-9_.-]{1,64}\Z")
+#: Deepest vendor directory level a sweep will descend (the tree is ~6 levels).
+_MAX_SWEEP_DEPTH = 32
+
+
+def _is_bytecode_name(name: str) -> bool:
+    return name.endswith(_BYTECODE_SUFFIXES)
+
+
+def _safe_label(relative: str) -> str:
+    """A log-safe rendering of a vendor path (no control chars, no unbounded text)."""
+
+    name = relative.rsplit("/", 1)[-1]
+    return name if _SAFE_NAME.fullmatch(name) else "<unnamed>"
+
+
+#: CPython cache magics for every version this product can plausibly find on disk.
+#: A stale cache written by another interpreter must be repairable too (r3 finding 4).
+_KNOWN_BYTECODE_MAGICS = frozenset(
+    {
+        b"\x42\x0d\x0d\x0a", b"\x55\x0d\x0d\x0a", b"\x6f\x0d\x0d\x0a",
+        b"\xa7\x0d\x0d\x0a", b"\xb3\x0d\x0d\x0a", b"\xc1\x0d\x0d\x0a",
+        b"\xcb\x0d\x0d\x0a", b"\xd5\x0d\x0d\x0a",
+    }
+)
+
+
+def _bytecode_identity(dir_fd: int, name: str) -> int | None:
+    """Return the inode of a file that really is a CPython cache file, else None.
+
+    Checks the header (a known cache magic, not merely a ``.pyc`` suffix — r3
+    finding 3) and reports the inode so the caller can prove it is deleting the
+    very file it inspected (r3 finding 1).
+    """
+
+    try:
+        handle = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+    except OSError:
+        return None
+    try:
+        info = os.fstat(handle)
+        if not stat.S_ISREG(info.st_mode) or info.st_size < 16:
+            return None
+        header = os.read(handle, 4)
+        if header not in _KNOWN_BYTECODE_MAGICS and header != importlib.util.MAGIC_NUMBER:
+            return None
+        return info.st_ino
+    except OSError:
+        return None
+    finally:
+        try:
+            os.close(handle)
+        except OSError:
+            pass
+
+
+def _sweep_bytecode() -> list[str]:
+    """Delete derived bytecode so the fixed manifest matches again.
+
+    Incident 2026-11-14: five ``.pyc`` files written by an in-process import made
+    every dialogue turn die at ``verify_vendor`` for hours (the error was a
+    RuntimeError inside a child whose diagnostics are suppressed). Bytecode is
+    derived from source already covered by the manifest digest, so removing it
+    can not hide a source change -- and refusing to start over a stale cache is
+    strictly worse than deleting the cache.
+
+    Safety rules, each pinned by a test:
+
+    * only files whose header carries this interpreter's cache magic are deleted
+      (suffix alone is not proof);
+    * the whole tree is walked — no directory is skipped, so polluted venvs and
+      nested ``__pycache__`` are repaired too;
+    * every open/unlink/rmdir is relative to a directory fd opened with
+      ``O_NOFOLLOW``, and the walk is depth-first so at most one fd per tree level
+      is held (a wide directory can not exhaust descriptors).
+    """
+
+    removed: list[str] = []
+    try:
+        root_fd = os.open(VENDOR, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        return removed
+    try:
+        _sweep_directory(root_fd, "", removed, 0)
+    finally:
+        try:
+            os.close(root_fd)
+        except OSError:
+            pass
+    return removed
+
+
+def _sweep_directory(dir_fd: int, relative: str, removed: list[str], depth: int) -> None:
+    try:
+        with os.scandir(dir_fd) as entries:
+            names = [(entry.name, entry.is_dir(follow_symlinks=False)) for entry in entries]
+    except OSError:
+        return
+    for name, is_dir in names:
+        if is_dir:
+            continue
+        if not _is_bytecode_name(name):
+            continue
+        inode = _bytecode_identity(dir_fd, name)
+        if inode is None:
+            continue
+        try:
+            # Only delete the inode we inspected: a name swapped between the check
+            # and the unlink must not cost an unrelated file (r3 finding 1).
+            current = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+            if current.st_ino != inode:
+                continue
+            os.unlink(name, dir_fd=dir_fd)
+            removed.append(f"{relative}{name}")
+        except OSError:
+            continue
+    if depth >= _MAX_SWEEP_DEPTH:
+        return
+    for name, is_dir in names:
+        if not is_dir:
+            continue
+        try:
+            child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+        except OSError:
+            continue
+        try:
+            _sweep_directory(child, f"{relative}{name}/", removed, depth + 1)
+        finally:
+            try:
+                os.close(child)
+            except OSError:
+                pass
+        if name == _BYTECODE_DIR_NAME:
+            try:
+                os.rmdir(name, dir_fd=dir_fd)  # only succeeds when now empty
+            except OSError:
+                pass
+
+
+def _mismatch_error(files: list[Path], expected_count: object) -> RuntimeError:
+    """Name the likely culprit so the next incident takes seconds, not an afternoon."""
+    detail = f"files={len(files)} expected={expected_count}"
+    bytecode = [
+        path.relative_to(VENDOR).as_posix()
+        for path in files
+        if path.suffix == ".pyc" or "__pycache__" in path.parts
+    ]
+    if bytecode:
+        shown = ", ".join(_safe_label(path) for path in bytecode[:_MISMATCH_HINT_LIMIT])
+        detail += (
+            f"; {len(bytecode)} bytecode file(s) such as {shown}"
+            " -- remove every __pycache__ under components/agent_engine/upstream"
+        )
+    return RuntimeError(f"Fixed vendor manifest mismatch; refusing import ({detail})")
+
 
 def _tree_signature(manifest_sha: str) -> tuple[str, int]:
     signature = hashlib.sha256()
     signature.update(manifest_sha.encode())
-    count = 0
-    for path in sorted(VENDOR.rglob("*")):
-        if path.is_symlink():
-            raise RuntimeError("Vendor symbolic links are forbidden")
-        if path.is_file():
-            info = path.stat()
-            signature.update(
-                path.relative_to(VENDOR).as_posix().encode()
-                + b"\0"
-                + str(info.st_size).encode()
-                + b"\0"
-                + str(info.st_mtime_ns).encode()
-                + b"\0"
-            )
-            count += 1
-    return signature.hexdigest(), count
+    files = _vendor_files()
+    for path in files:
+        info = path.stat()
+        signature.update(
+            path.relative_to(VENDOR).as_posix().encode()
+            + b"\0"
+            + str(info.st_size).encode()
+            + b"\0"
+            + str(info.st_mtime_ns).encode()
+            + b"\0"
+        )
+    return signature.hexdigest(), len(files)
 
 
 def _read_receipt(root: Path | None, signature: str, manifest_sha: str) -> Report | None:
@@ -221,25 +418,125 @@ def verify_vendor(root: Path | None = None) -> Report:
             raise RuntimeError("Fixed vendor manifest mismatch; refusing import")
         return cast(Report, cached)
     digest = hashlib.sha256()
-    for path in sorted(VENDOR.rglob("*")):
-        if path.is_symlink():
-            raise RuntimeError("Vendor symbolic links are forbidden")
-        if path.is_file():
-            digest.update(
-                path.relative_to(VENDOR).as_posix().encode()
-                + b"\0"
-                + hashlib.sha256(path.read_bytes()).digest()
-            )
-    actual = {"commit": COMMIT, "tree_sha256": digest.hexdigest(), "file_count": count}
+    files = _vendor_files()
+    for path in files:
+        digest.update(
+            path.relative_to(VENDOR).as_posix().encode()
+            + b"\0"
+            + hashlib.sha256(path.read_bytes()).digest()
+        )
+    actual = {"commit": COMMIT, "tree_sha256": digest.hexdigest(), "file_count": len(files)}
     if any(manifest.get(key) != value for key, value in actual.items()):
-        raise RuntimeError("Fixed vendor manifest mismatch; refusing import")
+        swept = _sweep_bytecode()
+        if swept:
+            _logger.warning(
+                "vendor_bytecode_swept count=%d sample=%s",
+                len(swept),
+                ",".join(_safe_label(path) for path in swept[:_MISMATCH_HINT_LIMIT]),
+            )
+            files = _vendor_files()
+            digest = hashlib.sha256()
+            for path in files:
+                digest.update(
+                    path.relative_to(VENDOR).as_posix().encode()
+                    + b"\0"
+                    + hashlib.sha256(path.read_bytes()).digest()
+                )
+            actual = {"commit": COMMIT, "tree_sha256": digest.hexdigest(), "file_count": len(files)}
+        if any(manifest.get(key) != value for key, value in actual.items()):
+            raise _mismatch_error(files, manifest.get("file_count"))
     _write_receipt(root, signature, manifest_sha, actual)
     return actual
 
 
+# ---------------------------------------------------------------- forwarded switches
+#
+# F1 semantic recall is configured by environment variables that the parent sets
+# and the text-chat child reads through ``semantic_memory``. The child environment
+# below is a *fixed* allowlist, so before this block those variables never arrived:
+# the child always saw ``recall_mode() == "off"``, took the lexical branch, and the
+# prefetch file the parent wrote (*_prefetch_semantic_hits -> prefetch_for*) was
+# dead mail. The fix is a *value* allowlist, never arbitrary inheritance: only the
+# three non-secret retrieval switches pass, and only when their value is one this
+# build understands. A rejected value is dropped (the child falls back to its own
+# default) and logged once per key per process.
+#
+# Invariant (kept identical to ``semantic_memory``): a prefetch file written by the
+# parent is this turn's explicit intent, and the child reads it only when its mode
+# is not ``off``. The parent writes no prefetch file in ``off`` mode either, so an
+# ``off`` child must never consume (or even open) one -- ``_read_prefetch`` is only
+# reachable from the non-``off`` branch of ``MemoryStore.search`` /
+# ``RecallIndex.search``.
+#
+# The allowed values are duplicated here instead of imported: this module is loaded
+# with ``-I -S`` and must not import product modules at import time. The single
+# assertion that keeps the copies honest lives in ``test_engine_entry.py``
+# (``ForwardedSwitchTests.test_allowed_values_match_semantic_memory``).
+MODE_ENV = "JARVIS_SEMANTIC_RECALL_MODE"
+RERANK_ENV = "JARVIS_SEMANTIC_RERANK"
+MODEL_ENV = "JARVIS_EMBEDDING_MODEL"
+MEDIA_MODE_ENV = "JARVIS_MEDIA_MODE"
+L0_MODE_ENV = "JARVIS_L0_MODE"
+FORWARDED_CHOICES: Mapping[str, tuple[str, ...]] = {
+    MODE_ENV: ("off", "shadow", "on"),
+    RERANK_ENV: ("off", "on"),
+    # Kept in sync with semantic_memory.EMBEDDING_MODELS by an assertion test.
+    MODEL_ENV: ("text-embedding-v4", "qwen3.7-text-embedding"),
+    # Deterministic direct answers (dlg-l0); the child defaults to shadow.
+    L0_MODE_ENV: ("off", "shadow", "on"),
+}
+
+_logger = logging.getLogger(__name__)
+FORWARD_WARN_INTERVAL_SECONDS = 600.0
+_forward_warned_at: dict[str, float] = {}
+
+
+def forwarded_switches(source: Mapping[str, str] | None = None) -> dict[str, str]:
+    """The three retrieval switches, each only when its value is known-good.
+
+    Unknown values are dropped rather than corrected: the child's own default then
+    applies, which is exactly the behaviour an operator would get by not setting
+    the variable at all. Values are normalised the same way ``semantic_memory``
+    normalises them (strip + lower-case), so ``" ON "`` and ``"on"`` agree.
+    """
+    current = os.environ if source is None else source
+    forwarded: dict[str, str] = {}
+    for name, allowed in FORWARDED_CHOICES.items():
+        raw = current.get(name)
+        if raw is None or not raw.strip():
+            continue
+        value = raw.strip().lower()
+        if value in allowed:
+            forwarded[name] = value
+        else:
+            warn_forward_rejected(name)
+    return forwarded
+
+
+def warn_forward_rejected(name: str) -> None:
+    """One line per key per interval; the value itself is never logged."""
+    now = time.monotonic()
+    last = _forward_warned_at.get(name)
+    if last is not None and now - last < FORWARD_WARN_INTERVAL_SECONDS:
+        return
+    _forward_warned_at[name] = now
+    _logger.warning(
+        "%s has an unsupported value; not forwarded to the engine child (default applies)", name
+    )
+
+
 def environment(root: Path) -> dict[str, str]:
-    # Do not inherit secrets, proxies, Python settings, or the host Hermes home.
-    return {
+    """Fixed secret-free environment for the engine child, plus validated switches.
+
+    Never inherits secrets, proxies, Python settings, or the host Hermes home. The
+    only values taken from the parent are :data:`FORWARDED_CHOICES`, and only when
+    they match an allowed literal -- see :func:`forwarded_switches`.
+    """
+    # 统一解析到真实路径：子进程侧 home.validate_root() 会把 root 解析掉
+    # （macOS 上 /var → /private/var），父进程若用未解析的字符串构造环境，
+    # 两边就会对不上，触发"子进程环境必须与无秘密产品环境完全一致"的硬校验。
+    root = Path(root).resolve()
+    env = {
         "HOME": str(root / "home"),
         "HERMES_HOME": str(root / "engine-home"),
         "JARVIS_HOME": str(root / "engine-home"),
@@ -255,6 +552,14 @@ def environment(root: Path) -> dict[str, str]:
         "UV_PYTHON_DOWNLOADS": "never",
         "PIP_NO_INDEX": "1",
     }
+    env.update(forwarded_switches())
+    # Media wiring: forward only the non-secret on/off switch. The DashScope key
+    # value is injected separately by the launcher so it never enters this
+    # reportable environment dict (worker() serialises these values).
+    media_mode = os.environ.get(MEDIA_MODE_ENV)
+    if isinstance(media_mode, str) and media_mode.strip().lower() == "on":
+        env[MEDIA_MODE_ENV] = "on"
+    return env
 
 
 class OfflinePolicy:
@@ -740,31 +1045,37 @@ def self_test(
 
 def self_evaluate() -> Report:
     """Evaluate fixed layout and sanitized environment policy without vendor IO."""
-    from datetime import datetime, timezone
+    from datetime import datetime
 
     # Pure environment builder: deliberately not self_test/worker/verify_vendor.
     candidate = environment(Path("/jarvis-evaluation-not-created"))
+    fixed_keys = {
+        "HOME",
+        "HERMES_HOME",
+        "JARVIS_HOME",
+        "HERMES_RUNTIME_DIR",
+        "TMPDIR",
+        "XDG_CACHE_HOME",
+        "XDG_CONFIG_HOME",
+        "PATH",
+        "LANG",
+        "PYTHONNOUSERSITE",
+        "PYTHONDONTWRITEBYTECODE",
+        "UV_OFFLINE",
+        "UV_PYTHON_DOWNLOADS",
+        "PIP_NO_INDEX",
+    }
+    # The three retrieval switches may appear, but only with an allowed literal.
+    switches_valid = all(
+        name in FORWARDED_CHOICES and value in FORWARDED_CHOICES[name]
+        for name, value in candidate.items()
+        if name not in fixed_keys
+    )
     checks = {
         "fixed_interpreter_layout": PYTHON == VENV / "bin/python3",
         "vendor_layout": VENDOR == PROJECT / "components/agent_engine/upstream",
         "pinned_commit": bool(re.fullmatch(r"[0-9a-f]{40}", COMMIT)),
-        "minimal_environment": set(candidate)
-        == {
-            "HOME",
-            "HERMES_HOME",
-            "JARVIS_HOME",
-            "HERMES_RUNTIME_DIR",
-            "TMPDIR",
-            "XDG_CACHE_HOME",
-            "XDG_CONFIG_HOME",
-            "PATH",
-            "LANG",
-            "PYTHONNOUSERSITE",
-            "PYTHONDONTWRITEBYTECODE",
-            "UV_OFFLINE",
-            "UV_PYTHON_DOWNLOADS",
-            "PIP_NO_INDEX",
-        },
+        "minimal_environment": fixed_keys <= set(candidate) and switches_valid,
         "offline_environment": candidate.get("UV_OFFLINE") == "1"
         and candidate.get("PIP_NO_INDEX") == "1"
         and candidate.get("PATH") == "/nonexistent",
@@ -780,7 +1091,7 @@ def self_evaluate() -> Report:
         "improvement_directions": [
             "Prefer a supported externally-owned runtime API when upstream provides one."
         ],
-        "last_evaluated_at": datetime.now(timezone.utc).isoformat(),
+        "last_evaluated_at": datetime.now(UTC).isoformat(),
         "upstream_commit": COMMIT,
         "sdk_initialization_unmodified": False,
         "checks": checks,

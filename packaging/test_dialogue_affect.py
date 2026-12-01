@@ -77,6 +77,19 @@ class DialogueAffectTests(unittest.TestCase):
         self.assertNotIn("answer_fact", prompt)
         self.assertNotIn("我住在天水。你", prompt)
 
+    def test_prompt_instructs_model_to_follow_sirs_language(self) -> None:
+        engine = affect_engine.AffectEngine(self.root, clock=lambda: 1000.0)
+        decision = engine.handle("Good evening, Sir.", is_task=False)
+        prompt = self.dialogue.build_system_prompt(
+            decision,
+            memories=(),
+            resumed_tasks=(),
+            previous_responses=(),
+        )
+        self.assertIn("语言跟随", prompt)
+        self.assertIn("英文", prompt)
+        self.assertIn("中文", prompt)
+
     def test_actions_are_projected_to_words_not_enum_names(self) -> None:
         engine = affect_engine.AffectEngine(self.root, clock=lambda: 1000.0)
         decision = engine.handle("你好")
@@ -434,12 +447,137 @@ class DialogueAffectTests(unittest.TestCase):
         self.assertTrue(any("RuntimeError" in line for line in logs.output))
         self.assertFalse(any("private detail" in line for line in logs.output))
 
-    def test_degraded_reply_is_marked_and_is_not_a_scripted_emotional_line(self) -> None:
+    def test_degraded_confirmation_is_a_protocol_marker_not_scripted_dialogue(self) -> None:
         result = self.dialogue.degraded_confirmation("请整理这份笔记")
         self.assertTrue(result.degraded)
-        self.assertIn("[降级]", result.text)
-        self.assertNotIn("生气", result.text)
-        self.assertNotIn("芥蒂", result.text)
+        self.assertTrue(result.needs_confirmation)
+        self.assertEqual(result.text, self.dialogue.DEGRADED_MARKER)
+        self.assertNotIn("已收到", result.text)
+        self.assertNotIn("请整理这份笔记", result.text)
+
+    def test_degraded_marker_becomes_a_structured_confirmation_signal_next_turn(self) -> None:
+        """Audit BRAIN-009(c): the signal is structured; wording stays model-authored."""
+        degraded = self.dialogue.degraded_confirmation("随便什么输入")
+        turn = self.dialogue.prepare_turn(self.root, "你好", previous_responses=(degraded.text,))
+        self.assertIn("没有生成回复", turn.system_prompt)
+        self.assertNotIn(self.dialogue.DEGRADED_MARKER, turn.system_prompt)
+        self.assertNotIn("避免与先前实际答复逐字重复", turn.system_prompt)
+
+    def test_non_degraded_previous_response_does_not_trigger_confirmation_signal(self) -> None:
+        turn = self.dialogue.prepare_turn(
+            self.root, "你好", previous_responses=("昨天的正常回复",)
+        )
+        self.assertNotIn("没有生成回复", turn.system_prompt)
+        self.assertIn("避免与先前实际答复逐字重复", turn.system_prompt)
+
+
+class LearningCollectionTests(unittest.TestCase):
+    """Shadow collection must be invisible: same decision, no raw words on disk."""
+
+    SECRET = "Sir的独一份暗号-K7L-请勿写盘"
+
+    def setUp(self) -> None:
+        import os
+        import tempfile
+
+        self.dialogue = load_bridge()
+        self.root = Path(tempfile.mkdtemp(dir=os.environ["TMPDIR"])).resolve()
+        self.root.chmod(0o700)
+        self.addCleanup(self._cleanup)
+        import learning_ledger
+
+        self.ledger = learning_ledger
+        learning_ledger.reset_warnings()
+
+    def _cleanup(self) -> None:
+        import shutil
+
+        self.root.chmod(0o700)
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def with_mode(self, value: str):
+        import os
+
+        return patch.dict(os.environ, {self.ledger.ENV_MODE: value})
+
+    def test_off_mode_creates_no_learning_database(self) -> None:
+        with self.with_mode("off"):
+            turn = self.dialogue.prepare_turn(self.root, "你好")
+        self.assertEqual(turn.decision.action, "normal")
+        self.assertFalse((self.root / self.ledger.DB_NAME).exists())
+
+    def test_shadow_collects_one_sample_per_turn_without_the_message(self) -> None:
+        with self.with_mode("shadow"):
+            turn = self.dialogue.prepare_turn(self.root, f"{self.SECRET} 请整理笔记")
+        samples = self.ledger.export_task(self.root, "dialogue_intent")
+        self.assertEqual(len(samples), 1)
+        self.assertEqual(samples[0]["label"], turn.decision.action)
+        self.assertEqual(samples[0]["source"], "engine")
+        self.assertIsNone(samples[0]["confidence"])
+        features = samples[0]["features"]
+        self.assertEqual(set(features["intent"]), {
+            "acknowledge_feeling",
+            "comply",
+            "proactive",
+            "literal_only",
+            "degraded",
+            "generation_required",
+            "minimal_confirmation_only",
+        })
+        self.assertIsInstance(features["style"]["formality"], float)
+        database = self.root / self.ledger.DB_NAME
+        raw = b"".join(
+            path.read_bytes()
+            for path in (database, Path(str(database) + "-wal"))
+            if path.exists()
+        )
+        self.assertNotIn(self.SECRET.encode("utf-8"), raw)
+
+    def test_shadow_does_not_change_the_decision_or_prompt(self) -> None:
+        import os
+        import tempfile
+
+        quiet_root = Path(tempfile.mkdtemp(dir=os.environ["TMPDIR"])).resolve()
+        quiet_root.chmod(0o700)
+        self.addCleanup(lambda: self._rmtree(quiet_root))
+        quiet_engine = affect_engine.AffectEngine(quiet_root, clock=lambda: 1000.0)
+        loud_engine = affect_engine.AffectEngine(self.root, clock=lambda: 1000.0)
+        with self.with_mode("off"):
+            quiet = self.dialogue.prepare_turn(quiet_root, "我胸口疼", engine=quiet_engine)
+        with self.with_mode("shadow"):
+            loud = self.dialogue.prepare_turn(self.root, "我胸口疼", engine=loud_engine)
+        self.assertEqual(loud.decision.action, quiet.decision.action)
+        self.assertEqual(loud.decision.style, quiet.decision.style)
+        self.assertEqual(loud.decision.intent, quiet.decision.intent)
+        # Byte-identical model input: collection cannot leak into the prompt.
+        self.assertEqual(
+            loud.system_prompt.encode("utf-8"), quiet.system_prompt.encode("utf-8")
+        )
+        self.assertFalse((quiet_root / self.ledger.DB_NAME).exists())
+        self.assertTrue((self.root / self.ledger.DB_NAME).exists())
+
+    @staticmethod
+    def _rmtree(path: Path) -> None:
+        import shutil
+
+        path.chmod(0o700)
+        shutil.rmtree(path, ignore_errors=True)
+
+    def test_collection_failure_never_blocks_the_turn(self) -> None:
+        with (
+            self.with_mode("shadow"),
+            patch.object(
+                self.ledger, "record_judgment", side_effect=RuntimeError("disk full")
+            ),
+        ):
+            turn = self.dialogue.prepare_turn(self.root, "你好")
+        self.assertIsNotNone(turn.decision)
+        self.assertIn("当前感受", turn.system_prompt)
+
+    def test_ledger_import_failure_never_blocks_the_turn(self) -> None:
+        with patch.object(self.dialogue, "learning_ledger", None):
+            turn = self.dialogue.prepare_turn(self.root, "你好")
+        self.assertEqual(turn.decision.action, "normal")
 
 
 if __name__ == "__main__":

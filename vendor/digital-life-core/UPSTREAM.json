@@ -1,0 +1,45 @@
+{
+  "project": "digital-life-core",
+  "origin": "https://github.com/mashangshui/digital-life-core.git",
+  "commit": "d984665ff2e452cf9f57d845cfb93bfb9a64b6b1",
+  "commit_subject": "v1.0.1 补漏：默认每回合能耗降到 1/40，清掉器官的空壳能力声明",
+  "commit_date": "2026-10-30T15:45:11+08:00",
+  "package_version": "1.0.1",
+  "license": "MIT (declared in package.json; the upstream tree ships no LICENSE file)",
+  "vendored_at": "2026-10-30",
+  "vendored_verbatim": true,
+  "note": "原样入库，未改一个字节。python 对译在 packaging/dlc_port/，node 对拍由 packaging/dlc_port/node_oracle.mjs 直接跑这里的源码。",
+  "files": {
+    "index.ts": {
+      "lines": 7134,
+      "sha256": "d4bb2f3fb78f8c18c90f70434204fd9bab1d333ef11e2b6fa99cf1b29fbf0d92"
+    },
+    "src/chemistry-core.ts": {
+      "lines": 161,
+      "sha256": "ae8277d88f86458dddd6637bb03b648d460c0e05f62b9f2ab2fac48ee987cda8"
+    },
+    "src/epiphany.ts": {
+      "lines": 517,
+      "sha256": "6ea93d3ebcaad0b13001ce040d90025b848d3abf02734adcf02d75aedfe4b389"
+    },
+    "src/json-safe.ts": {
+      "lines": 134,
+      "sha256": "8ac60235ff261b73e4200f76a3998159c80603e6e8b450511b31a2e805d7f637"
+    },
+    "src/sleep-energy.ts": {
+      "lines": 172,
+      "sha256": "6a13f24fe5a101e5b496a05d8e9de415357b8c6640cce0496a9ae449c18ce9a0"
+    },
+    "src/organs/memory-affinity.ts": {
+      "lines": 440,
+      "sha256": "d7e35fa4daa1dfbd407aebb8f2c2806840ef3d405999ee1f7bf6a511355f54a0"
+    }
+  },
+  "slices_from_index_ts": {
+    "core_consts_and_gating": [195, 360],
+    "text_and_gap_gates": [1482, 1803],
+    "classify_request_error": [1813, 1836],
+    "will_and_commitment": [1840, 2047],
+    "dream_parse": [2480, 2546]
+  }
+}

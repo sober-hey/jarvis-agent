@@ -1,8 +1,9 @@
 """Default lifecycle policies are inspected without factories, probes or processes."""
 
-from dataclasses import replace
 import unittest
+from dataclasses import replace
 from unittest.mock import patch
+
 from test_ops_self_evaluation import evaluate
 
 

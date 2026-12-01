@@ -13,6 +13,7 @@ from typing import Any
 from unittest.mock import patch
 
 import product_config
+from evidence_support import private_scratch_base
 
 ENTRY = Path(__file__).with_name("switch_model.py")
 
@@ -44,8 +45,7 @@ def engine_bytes(config: dict[str, Any]) -> bytes:
 
 class SwitchModelTests(unittest.TestCase):
     def setUp(self) -> None:
-        parent = Path.home() / ".jarvis" / "tmp-test"
-        parent.mkdir(mode=0o700, exist_ok=True)
+        parent = private_scratch_base()
         self.temp = tempfile.TemporaryDirectory(prefix="switch-model-", dir=parent)
         self.addCleanup(self.temp.cleanup)
         self.base = Path(self.temp.name)
@@ -177,6 +177,22 @@ class SwitchModelTests(unittest.TestCase):
                 self.candidate, config_path=self.config, data_roots=[self.root], apply=True
             )
         self.assertEqual(before, (self.config.read_bytes(), self.engine.read_bytes()))
+
+    def test_settled_attempt_states_are_not_mistaken_for_corruption(self) -> None:
+        # chat_launcher writes "resolved" after reconciling an unknown and
+        # "local_invalid" when it refused before dispatch; both are settled.
+        attempts = self.root / "launcher-attempts"
+        attempts.mkdir(mode=0o700)
+        for state in ("completed", "unknown", "resolved", "local_invalid"):
+            self.put(
+                attempts / f"{state}.json",
+                json.dumps({"attempt_id": state, "state": state}).encode(),
+            )
+        module = self.module()
+        module._check_ledgers([self.root])
+        self.put(attempts / "bogus.json", json.dumps({"state": "bogus"}).encode())
+        with self.assertRaisesRegex(module.MigrationError, "corrupt"):
+            module._check_ledgers([self.root])
 
     def test_busy_launcher_lock_refuses_without_writes(self) -> None:
         lock_path = self.root / "launcher-session.lock"

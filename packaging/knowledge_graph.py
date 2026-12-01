@@ -69,6 +69,17 @@ EDGE_TYPES = frozenset(
 )
 SYMMETRIC_EDGES = frozenset({"correlates_with", "contradicts"})
 Record = dict[str, Any]
+# auto_link_nodes bounds (audit MEM-005): each limit caps one SQL query's
+# *output* rows, and the number of such queries per call is fixed by these
+# same constants -- so the total candidate/edge rows a call can ever touch is
+# a fixed ceiling independent of total graph size, even though an individual
+# query's row-examination cost still scales with how many rows share a
+# category (existing nodes_topic/nodes_type indexes narrow that). This is the
+# bounded, incremental alternative to auto_link's whole-graph snapshot; it
+# must never be used to justify calling auto_link itself from a hot path.
+AUTO_LINK_FOCUS_LIMIT = 64
+AUTO_LINK_REF_LIMIT = 16
+AUTO_LINK_NEIGHBOR_LIMIT = 200
 
 
 def _json(value: Any) -> str:
@@ -688,6 +699,103 @@ class KnowledgeGraph(PrivateStore):
                 self._one_hop(db, _decode(row)) for row in self._candidate_rows(db, question, k)
             ]
 
+    def relevant_nodes(
+        self,
+        text: str,
+        *,
+        limit: int = 6,
+        candidate_cap: int = 48,
+        max_terms: int = 32,
+        node_types: tuple[str, ...] = ("fact", "hypothesis", "behavior_pattern", "health_event"),
+        min_confidence: float = 0.6,
+        timeout: float = 0.5,
+    ) -> list[Record]:
+        """Few nodes lexically related to ``text``, for prompt context (MEM-001).
+
+        Read-only and bounded: each FTS5 index is probed newest-first, but
+        ``node_type``/``confidence``/hypothesis-confirmation are filtered
+        *inside* that same probe, before its own ``LIMIT candidate_cap`` --
+        not after. Filtering only after the limit let a flood of recent
+        observation nodes (a type never requested here) silently fill the
+        entire newest-first candidate window, so a real fact or confirmed
+        hypothesis just outside that window was never even scored. Nodes
+        below ``min_confidence`` and unconfirmed hypotheses are excluded by
+        that same pre-limit filter, not merely scored low.
+        No snapshot, no one-hop expansion, no auto_link, no write lock; the
+        connection is read-only (``file:...?mode=ro``) with a short busy
+        timeout so a writer can only cost ``timeout`` seconds.
+        Terms are CJK bigrams and >=3-letter words (single characters such as
+        的 would match nearly every node and are never used).
+        """
+        if type(text) is not str:
+            raise ValueError("Text must be a string")
+        if limit <= 0 or candidate_cap <= 0:
+            return []
+        types = sorted(set(node_types))
+        if not types:
+            return []
+        bigrams: dict[str, None] = {}
+        words: dict[str, None] = {}
+        for part in re.findall(
+            r"[\u3400-\u9fff]+|[^\W\u3400-\u9fff]+", unicodedata.normalize("NFKC", text)
+        ):
+            part = _search_text(part)
+            if re.fullmatch(r"[\u3400-\u9fff]+", part):
+                for i in range(len(part) - 1):
+                    bigrams.setdefault(part[i : i + 2])
+            elif len(part) >= 3 and not part.isdigit():
+                words.setdefault(part)
+        short = list(bigrams)[:max_terms]
+        long = list(words)[: max(0, max_terms - len(short))]
+        # Pre-limit filter shared by both probes: node_type/confidence/hypothesis
+        # confirmation join back to nodes *inside* the subquery, before its own
+        # ORDER BY rowid DESC LIMIT candidate_cap (MEM-001 fix).
+        type_placeholders = ",".join("?" for _ in types)
+        prefilter = (
+            f"n.node_type IN ({type_placeholders}) AND n.confidence>=? "
+            "AND (n.node_type!='hypothesis' OR json_extract(n.metadata,'$.status')='confirmed')"
+        )
+        clauses: list[str] = []
+        params: list[Any] = []
+        for table, column_terms in (("nodes_short", short), ("nodes_fts", long)):
+            if column_terms:
+                clauses.append(
+                    f"SELECT f.rowid FROM {table} f JOIN nodes n ON n.rowid=f.rowid WHERE "
+                    f"f.{table} MATCH ? AND {prefilter} ORDER BY f.rowid DESC LIMIT ?"
+                )
+                expression = " OR ".join('"' + t.replace('"', '""') + '"' for t in column_terms)
+                params.extend([expression, *types, min_confidence, candidate_cap])
+        if not clauses:
+            return []
+        sql = (
+            "SELECT rowid AS _rowid,id,node_type,category,key,value,confidence,source,"
+            "origin_table,origin_id,metadata FROM nodes WHERE rowid IN ("
+            + " UNION ".join(clauses)
+            + ")"
+        )
+        db = sqlite3.connect(self.path.absolute().as_uri() + "?mode=ro", uri=True, timeout=timeout)
+        try:
+            db.row_factory = sqlite3.Row
+            rows = db.execute(sql, params).fetchall()
+        finally:
+            db.close()
+        scored: list[tuple[int, float, int, Record]] = []
+        for row in rows:
+            record = dict(row)
+            metadata: object = json.loads(record.pop("metadata") or "{}")
+            if isinstance(metadata, dict) and cast(Record, metadata).get("active") is False:
+                continue  # retired hypothesis: kept for audit, not recalled
+            grams = set(_gram_set(record["value"], record["category"], record["key"]))
+            joined = " ".join(
+                _search_text(record[field]) for field in ("value", "category", "key")
+            )
+            score = sum(gram in grams for gram in short) + sum(word in joined for word in long)
+            if score:
+                rowid = int(record.pop("_rowid"))
+                scored.append((score, float(record["confidence"]), rowid, record))
+        scored.sort(key=lambda item: (-item[0], -item[1], -item[2]))
+        return [{**record, "match_score": score} for score, _, _, record in scored[:limit]]
+
     def find_causal_chain(self, start_category: str, end_category: str) -> list[Record]:
         """One shortest directed path per reachable start/end pair.
 
@@ -844,6 +952,17 @@ class KnowledgeGraph(PrivateStore):
         except (ValueError, OverflowError):
             return None, explicit
 
+    @staticmethod
+    def _is_active(node: Record) -> bool:
+        """A refuted/expired hypothesis contributes no auto_link candidates.
+
+        Shared by ``auto_link`` (whole-graph) and ``auto_link_nodes``
+        (bounded, incremental; audit MEM-005) so both apply one definition.
+        """
+        return node["node_type"] != "hypothesis" or node["metadata"].get(
+            "status", "pending"
+        ) in {"pending", "confirmed"}
+
     def auto_link(self) -> dict[str, int]:
         """Reconcile simple rule-derived candidates, leaving manual edges alone.
 
@@ -857,6 +976,12 @@ class KnowledgeGraph(PrivateStore):
         Automatic edge IDs use a reserved auto_ prefix. Repeated calls preserve
         IDs/timestamps, refresh scores/evidence and retract obsolete automatic
         edges only. This never upgrades nodes, diagnoses, or edits source data.
+
+        Whole-graph maintenance only (audit MEM-005): this snapshots every node
+        and edge while holding the write lock, so it must never run on an
+        alert/ingestion hot path -- only from a periodic, low-frequency
+        background job. Hot paths call ``auto_link_nodes`` for the nodes they
+        just wrote instead.
         """
         with self.connection(write=True) as db:
             nodes, edges = self._snapshot(db)
@@ -870,12 +995,7 @@ class KnowledgeGraph(PrivateStore):
                     start, end = sorted((start, end))
                 candidates[(start, end, kind)] = (confidence, sorted(refs), description)
 
-            active = [
-                node
-                for node in nodes.values()
-                if node["node_type"] != "hypothesis"
-                or node["metadata"].get("status", "pending") in {"pending", "confirmed"}
-            ]
+            active = [node for node in nodes.values() if self._is_active(node)]
             # Evidence inverted index avoids comparing every unrelated pair.
             by_evidence: dict[tuple[str, str], list[Record]] = defaultdict(list)
             pairs: dict[tuple[str, str], tuple[Record, Record]] = {}
@@ -961,6 +1081,221 @@ class KnowledgeGraph(PrivateStore):
                 if old["id"].startswith("auto_") and key not in candidates:
                     db.execute("DELETE FROM edges WHERE id=?", (old["id"],))
                     removed += 1
+        return {"added": added, "updated": updated, "removed": removed}
+
+    def auto_link_nodes(self, node_ids: Sequence[str]) -> dict[str, int]:
+        """Bounded, incremental ``auto_link`` for just-written nodes (MEM-005).
+
+        Applies the same three rules as ``auto_link`` -- shared-evidence
+        correlation, behavior-precedes-health_event, confirmed-hypothesis
+        evolves_to matching fact -- but only to pairs touching one of
+        ``node_ids``. Every neighbour candidate comes from a bounded, indexed
+        query (category/key via ``nodes_topic``, node_type via ``nodes_type``,
+        or a direct id lookup), never from ``auto_link``'s whole-graph
+        ``_snapshot``: see the ``AUTO_LINK_*`` constants for the fixed ceiling
+        this puts on rows examined per call, independent of graph size. This
+        is what an alert/ingestion hot path must call; only a periodic,
+        low-frequency background job may call whole-graph ``auto_link``.
+
+        Reconciliation (add/update/retract) is scoped to the edges already
+        touching a focus node, so an automatic edge between two nodes that
+        both lie outside ``node_ids`` is left untouched here -- a later
+        ``auto_link`` background pass reconciles those. The rule bodies are
+        intentionally duplicated rather than shared with ``auto_link``: a
+        focus-scoped rewrite of that method's inverted-evidence-index
+        algorithm would risk the well-tested whole-graph path for the sake of
+        this smaller one.
+        """
+        focus_ids = list(dict.fromkeys(i for i in node_ids if isinstance(i, str) and i))[
+            :AUTO_LINK_FOCUS_LIMIT
+        ]
+        if not focus_ids:
+            return {"added": 0, "updated": 0, "removed": 0}
+        limit = AUTO_LINK_NEIGHBOR_LIMIT
+        added = updated = removed = 0
+        with self.connection(write=True) as db:
+            for focus_id in focus_ids:
+                row = db.execute("SELECT * FROM nodes WHERE id=?", (focus_id,)).fetchone()
+                if row is None:
+                    continue
+                focus = _decode(row)
+                touching = [
+                    _decode(edge_row)
+                    for edge_row in db.execute(
+                        "SELECT * FROM (SELECT * FROM edges WHERE from_node=? LIMIT ?) "
+                        "UNION ALL SELECT * FROM (SELECT * FROM edges "
+                        "WHERE to_node=? AND from_node!=? LIMIT ?)",
+                        (focus_id, limit, focus_id, focus_id, limit),
+                    )
+                ]
+                pool: dict[str, Record] = {}
+
+                def gather(
+                    sql: str,
+                    params: tuple[Any, ...],
+                    *,
+                    focus_id: str = focus_id,
+                    limit: int = limit,
+                    pool: dict[str, Record] = pool,
+                ) -> None:
+                    for found in db.execute(sql + " LIMIT ?", (*params, limit)):
+                        if found["id"] != focus_id and found["id"] not in pool:
+                            pool[found["id"]] = _decode(found)
+
+                if self._is_active(focus):
+                    for ref in sorted(self._support(focus))[:AUTO_LINK_REF_LIMIT]:
+                        needle = _json(ref)  # exact quoted form stored in the JSON arrays
+                        gather(
+                            "SELECT * FROM nodes WHERE category=? AND "
+                            "(instr(evidence_ids,?)>0 OR "
+                            "(node_type='hypothesis' AND instr(metadata,?)>0))",
+                            (focus["category"], needle, needle),
+                        )
+                    opposite = {
+                        "health_event": "behavior_pattern",
+                        "behavior_pattern": "health_event",
+                    }.get(focus["node_type"])
+                    if opposite is not None:
+                        # No ORDER BY created_at: that column is unindexed and
+                        # would force a full scan. Newest-by-rowid is a bounded
+                        # approximation; auto_link's background pass is exact.
+                        gather(
+                            "SELECT * FROM nodes WHERE node_type=? ORDER BY rowid DESC",
+                            (opposite,),
+                        )
+                    if focus["node_type"] in {"fact", "hypothesis"}:
+                        gather(
+                            "SELECT * FROM nodes WHERE category=? AND key=? AND value=? "
+                            "AND node_type IN ('fact','hypothesis')",
+                            (focus["category"], focus["key"], focus["value"]),
+                        )
+                for edge in touching:
+                    other_id = (
+                        edge["to_node"] if edge["from_node"] == focus_id else edge["from_node"]
+                    )
+                    if edge["id"].startswith("auto_") and other_id not in pool:
+                        gather("SELECT * FROM nodes WHERE id=?", (other_id,))
+
+                active_pool = [node for node in pool.values() if self._is_active(node)]
+                candidates: dict[tuple[str, str, str], tuple[float, list[str], str]] = {}
+
+                def candidate(
+                    a: Record,
+                    b: Record,
+                    kind: str,
+                    confidence: float,
+                    refs: set[str],
+                    description: str,
+                    candidates: Any = candidates,
+                ) -> None:
+                    start, end = a["id"], b["id"]
+                    if kind in SYMMETRIC_EDGES:
+                        start, end = sorted((start, end))
+                    candidates[(start, end, kind)] = (confidence, sorted(refs), description)
+
+                if self._is_active(focus):
+                    support = self._support(focus)
+                    for other in active_pool:
+                        common = support & self._support(other)
+                        if other["category"] == focus["category"] and other["key"] != focus[
+                            "key"
+                        ] and common:
+                            candidate(
+                                focus,
+                                other,
+                                "correlates_with",
+                                min(0.5, focus["confidence"], other["confidence"]),
+                                common,
+                                "共享证据的相关候选；不代表因果。",
+                            )
+                    if focus["node_type"] in ("behavior_pattern", "health_event"):
+                        behaviors = (
+                            [focus]
+                            if focus["node_type"] == "behavior_pattern"
+                            else [n for n in active_pool if n["node_type"] == "behavior_pattern"]
+                        )
+                        health = (
+                            [focus]
+                            if focus["node_type"] == "health_event"
+                            else [n for n in active_pool if n["node_type"] == "health_event"]
+                        )
+                        for behavior in behaviors:
+                            earlier, behavior_explicit = self._event_time(behavior)
+                            if earlier is None:
+                                continue
+                            for event in health:
+                                later, health_explicit = self._event_time(event)
+                                if later is None or not 0 <= (
+                                    later - earlier
+                                ).total_seconds() <= 6 * 3600:
+                                    continue
+                                explicit = behavior_explicit and health_explicit
+                                cap = 0.3 if explicit else 0.1
+                                refs = self._support(behavior) | self._support(event)
+                                basis = "事件时间" if explicit else "节点创建时间（不代表实际发生时间）"
+                                candidate(
+                                    behavior,
+                                    event,
+                                    "precedes",
+                                    min(cap, behavior["confidence"], event["confidence"]),
+                                    refs,
+                                    f"时序候选（非因果）：{basis}接近；"
+                                    "仅时间先后，需独立因果推断才能认定关联。",
+                                )
+                    same_topic = [
+                        node
+                        for node in active_pool
+                        if (node["category"], node["key"], node["value"])
+                        == (focus["category"], focus["key"], focus["value"])
+                    ]
+                    if focus["node_type"] == "hypothesis" and focus["metadata"].get(
+                        "status"
+                    ) == "confirmed":
+                        for fact in same_topic:
+                            if fact["node_type"] == "fact":
+                                candidate(
+                                    focus,
+                                    fact,
+                                    "evolves_to",
+                                    min(focus["confidence"], fact["confidence"]),
+                                    self._support(focus) | self._support(fact),
+                                    "已确认假设对应同主题、同内容的事实；保留原始来源。",
+                                )
+                    elif focus["node_type"] == "fact":
+                        for hyp in same_topic:
+                            if (
+                                hyp["node_type"] == "hypothesis"
+                                and hyp["metadata"].get("status") == "confirmed"
+                            ):
+                                candidate(
+                                    hyp,
+                                    focus,
+                                    "evolves_to",
+                                    min(hyp["confidence"], focus["confidence"]),
+                                    self._support(hyp) | self._support(focus),
+                                    "已确认假设对应同主题、同内容的事实；保留原始来源。",
+                                )
+
+                existing = {(e["from_node"], e["to_node"], e["edge_type"]): e for e in touching}
+                for key, (confidence, refs, description) in candidates.items():
+                    old = existing.get(key)
+                    if old is None:
+                        self._put_edge(db, *key, confidence, refs, description, automatic=True)
+                        added += 1
+                    elif old["id"].startswith("auto_") and (
+                        old["confidence"],
+                        old["evidence_ids"],
+                        old["description"],
+                    ) != (confidence, refs, description):
+                        db.execute(
+                            "UPDATE edges SET confidence=?,evidence_ids=?,description=? WHERE id=?",
+                            (confidence, _json(refs), description, old["id"]),
+                        )
+                        updated += 1
+                for key, old in existing.items():
+                    if old["id"].startswith("auto_") and key not in candidates:
+                        db.execute("DELETE FROM edges WHERE id=?", (old["id"],))
+                        removed += 1
         return {"added": added, "updated": updated, "removed": removed}
 
     def export_dot(self) -> str:

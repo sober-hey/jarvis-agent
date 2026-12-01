@@ -2,17 +2,17 @@
 
 from __future__ import annotations
 
-from contextlib import ExitStack
-from datetime import datetime, timezone
 import builtins
 import importlib
 import json
 import os
-from pathlib import Path
 import socket
 import sqlite3
 import subprocess
 import unittest
+from contextlib import ExitStack
+from datetime import UTC, datetime
+from pathlib import Path
 from types import ModuleType
 from typing import Any
 from unittest.mock import patch
@@ -55,7 +55,7 @@ def evaluate(test: unittest.TestCase, name: str) -> tuple[ModuleType, dict[str, 
         test.assertTrue(all(isinstance(v, str) and v.strip() for v in result[key]))
     stamp = datetime.fromisoformat(result["last_evaluated_at"])
     test.assertIsNotNone(stamp.tzinfo)
-    test.assertLess(abs((datetime.now(timezone.utc) - stamp).total_seconds()), 30)
+    test.assertLess(abs((datetime.now(UTC) - stamp).total_seconds()), 30)
     test.assertTrue(result["checks"])
     test.assertTrue(all(type(value) is bool for value in result["checks"].values()))
     test.assertEqual(result["ok"], all(result["checks"].values()))

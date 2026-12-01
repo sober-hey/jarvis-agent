@@ -22,6 +22,7 @@ import sys
 import time
 from collections import deque
 from dataclasses import asdict, dataclass, field
+from datetime import UTC
 from pathlib import Path
 from typing import Any, TextIO, cast
 
@@ -141,6 +142,14 @@ class Runtime:
 
 
 class Supervisor:
+    # ENG-007: ps at full tick cadence (default 0.2s) is unnecessary load for
+    # identity witnessing, which only needs roughly 1 Hz freshness; caching
+    # also gives _table() something to fall back on when a single `ps` call
+    # times out or exits nonzero instead of taking that as grounds to tear
+    # down every component.
+    TABLE_MIN_INTERVAL = 1.0
+    TABLE_FAILURE_LIMIT = 5
+
     def __init__(self, root: Path, components: tuple[Component, ...], tick: float = 0.2) -> None:
         self.root = root.resolve()
         self.owner = OwnerLock(self.root)
@@ -149,8 +158,18 @@ class Supervisor:
         self.stopping = False
         self.started = time.monotonic()
         self.state = "starting"
+        self._table_cache: dict[int, Identity] = {}
+        self._table_cache_at: float = 0.0
+        self._table_failures = 0
 
     def event(self, event: str, **fields: object) -> None:
+        """Append one line to supervisor.log; a broken disk never raises.
+
+        This is called from error and shutdown paths, i.e. precisely when the
+        disk or the log file may be the thing that just failed. Raising here
+        escaped run(), skipped the remaining per-component cleanup and left
+        orphan processes behind, so the write is best-effort by design.
+        """
         row = (
             json.dumps(
                 {"time": time.time(), "event": event, "supervisor_pid": os.getpid(), **fields},
@@ -159,14 +178,68 @@ class Supervisor:
             )
             + "\n"
         )
-        descriptor = os.open(
-            self.root / "supervisor.log", os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600
-        )
+        try:
+            descriptor = os.open(
+                self.root / "supervisor.log", os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600
+            )
+        except OSError:
+            return
         try:
             os.write(descriptor, row.encode())
             os.fsync(descriptor)
+        except OSError:
+            return
         finally:
-            os.close(descriptor)
+            try:
+                os.close(descriptor)
+            except OSError:  # pragma: no cover - already gone
+                pass
+
+    def _table(self) -> dict[int, Identity]:
+        """Cached, fault-tolerant `ps` snapshot for the main loop only.
+
+        ENG-007: the main loop used to call the module-level process_table()
+        directly every tick; a single `ps` timeout or nonzero exit (machine
+        under load, sandboxed/restricted environment) propagated out of
+        run()'s try block and tore down every supervised component. A cached
+        table tolerates up to TABLE_FAILURE_LIMIT consecutive failures by
+        reusing the last good snapshot (logging each one); only a persistent
+        failure run -- or the very first call ever failing, before any good
+        snapshot exists -- still raises and lets the outer handler escalate.
+        launch()/cleanup()/OwnerLock still call process_table() directly:
+        those are rare, one-shot events, not a 5 Hz polling loop.
+        """
+        now = time.monotonic()
+        if self._table_cache and now - self._table_cache_at < self.TABLE_MIN_INTERVAL:
+            return self._table_cache
+        try:
+            table = process_table()
+        except (subprocess.TimeoutExpired, subprocess.CalledProcessError, OSError) as exc:
+            self._table_failures += 1
+            self.event(
+                "process_table_error",
+                reason=f"{type(exc).__name__}: {exc}",
+                consecutive=self._table_failures,
+            )
+            if not self._table_cache or self._table_failures > self.TABLE_FAILURE_LIMIT:
+                raise
+            return self._table_cache
+        self._table_failures = 0
+        self._table_cache = table
+        self._table_cache_at = now
+        return table
+
+    def _safe_snapshot(self) -> None:
+        """Status is observability data: a full disk must not stop supervision.
+
+        The main loop used to call snapshot() bare, so an OSError from the status
+        file left run() through the generic handler, which cleaned up every
+        healthy child and exited - a write failure killed the supervisor.
+        """
+        try:
+            self.snapshot()
+        except OSError as exc:
+            self.event("snapshot_failed", reason=type(exc).__name__)
 
     def snapshot(self) -> None:
         now = time.monotonic()
@@ -354,11 +427,18 @@ class Supervisor:
             runtime.failures.popleft()
         if len(runtime.failures) >= runtime.spec.restart.crash_limit:
             runtime.state = "circuit_open"
+            # ENG-007: circuit_open used to be a terminal state -- the
+            # supervisor stayed alive and "healthy" from launchd/systemd's
+            # point of view while a crash-looping component sat dead forever.
+            # retry_at reuses the same backoff field so the main loop's single
+            # half-open retry (below) needs no extra per-runtime state.
+            runtime.retry_at = now + runtime.spec.restart.circuit_reset_after
             self.event(
                 "circuit_open",
                 component=runtime.spec.name,
                 reason=reason,
                 failures=len(runtime.failures),
+                retry_at=runtime.retry_at,
             )
         else:
             delay = min(
@@ -368,6 +448,31 @@ class Supervisor:
             runtime.retry_at = now + delay
             runtime.state = "backoff"
             self.event("restart_scheduled", component=runtime.spec.name, reason=reason, delay=delay)
+
+    def _maybe_restart(self, runtime: Runtime, now: float) -> None:
+        """Launch a component whose process slot is empty, if its cooldown has
+        elapsed. Extracted from run()'s main loop (ENG-007 test coverage) so
+        the backoff-retry and circuit-breaker half-open-retry branches can be
+        driven directly with a fake clock instead of a live run() loop.
+
+        Preconditions/postconditions match the inline code this replaced:
+        caller already checked ``runtime.process is None`` and always
+        ``continue``s afterwards regardless of what happens here.
+        """
+        if runtime.state == "backoff" and now >= runtime.retry_at:
+            runtime.restart_count += 1
+            self.launch(runtime)
+        elif runtime.state == "circuit_open" and now >= runtime.retry_at:
+            # ENG-007: one half-open retry after the cooldown. launch()/
+            # failed() handle the outcome through the normal path: success ->
+            # mark_healthy clears the state below, failure -> a fresh
+            # (now-empty, the crash_window prune in failed() already dropped
+            # the old entries) failure streak starts a normal backoff instead
+            # of instantly reopening forever.
+            self.event("circuit_half_open", component=runtime.spec.name)
+            runtime.state = "backoff"
+            runtime.restart_count += 1
+            self.launch(runtime)
 
     def run(self) -> int:
         self.owner.acquire()
@@ -387,15 +492,13 @@ class Supervisor:
                 self.launch(runtime)
             self.state = "running"
             while not self.stopping:
-                table = process_table()
+                table = self._table()
                 for runtime in self.components:
                     now = time.monotonic()
                     if self.stopping:
                         break
                     if runtime.process is None:
-                        if runtime.state == "backoff" and now >= runtime.retry_at:
-                            runtime.restart_count += 1
-                            self.launch(runtime)
+                        self._maybe_restart(runtime, now)
                         continue
                     self.observe(runtime, table)
                     code = runtime.process.poll()
@@ -412,7 +515,7 @@ class Supervisor:
                             and time.monotonic() - runtime.last_ok >= runtime.spec.health.timeout
                         ):
                             self.failed(runtime, "health timeout: " + str(error))
-                self.snapshot()
+                self._safe_snapshot()
                 time.sleep(self.tick)
         except Exception as exc:
             exit_code = 1
@@ -429,7 +532,7 @@ class Supervisor:
                         exit_code = 1
                         self.event("cleanup_error", component=runtime.spec.name, reason=str(exc))
                 self.state = "stopped" if exit_code == 0 else "failed"
-                self.snapshot()
+                self._safe_snapshot()
                 self.event("supervisor_stopped", exit_code=exit_code)
             finally:
                 for signum, handler in handlers.items():
@@ -456,7 +559,7 @@ def read_status(root: Path) -> dict[str, Any]:
 def self_evaluate() -> dict[str, object]:
     """Exercise the real identity predicate; no ps, locks, state or signals."""
     from dataclasses import replace
-    from datetime import datetime, timezone
+    from datetime import datetime
 
     identity = Identity(101, 1, 101, 1000, "evaluation-generation", "evaluation-command")
     changes = (
@@ -483,7 +586,7 @@ def self_evaluate() -> dict[str, object]:
         "improvement_directions": [
             "Continue fault-injection coverage for descendant creation during shutdown grace periods."
         ],
-        "last_evaluated_at": datetime.now(timezone.utc).isoformat(),
+        "last_evaluated_at": datetime.now(UTC).isoformat(),
         "checks": checks,
         "ok": all(checks.values()),
     }
@@ -496,7 +599,10 @@ def main() -> int:
     parser.add_argument("--components", type=Path)
     parser.add_argument("--config", type=Path)
     parser.add_argument("--key-file", type=Path)
-    parser.add_argument("--port", type=int, default=8765)
+    # ENG-010: 8765 is the voice gateway's port (a separate process this
+    # supervisor never starts); the web component it does start defaults to
+    # 8767 (web_server.DEFAULT_WEB_PORT). This default must track that one.
+    parser.add_argument("--port", type=int, default=8767)
     parser.add_argument("--test-port", type=int)
     parser.add_argument("--acceptance-mode", action="store_true")
     parser.add_argument("--tick", type=float, default=0.2)

@@ -315,3 +315,21 @@ class AdmissionTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+# ------------------------------------------------ S4.2.2 pure function tests
+
+def test_resolve_ready_propagation():
+    from task_scheduler import resolve_ready
+
+    statuses = {"a": "completed", "b": "completed", "c": "failed"}
+    ready, failed = resolve_ready(statuses, {"d": ["a", "b"], "e": ["c"], "f": ["a", "c"]})
+    assert ready == {"d"}
+    assert failed == {"e", "f"}
+
+
+def test_detect_cycle_returns_path():
+    from task_scheduler import detect_cycle
+
+    assert detect_cycle(["A", "B", "C"], {"A": ["B"], "B": ["C"], "C": ["A"]}) == ["A", "B", "C", "A"]
+    assert detect_cycle(["A", "B"], {"A": ["B"], "B": []}) is None

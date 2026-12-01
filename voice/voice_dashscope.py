@@ -14,9 +14,7 @@ import io
 import json
 import logging
 import math
-import os
 import ssl
-import stat
 import time
 import urllib.error
 import urllib.request
@@ -54,27 +52,15 @@ class DashScopeError(RuntimeError):
 
 
 def _read_key() -> str:
+    from voice_credentials import CredentialFileError, read_owner_only_file
+
     try:
-        fd = os.open(KEY_PATH, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, "r", encoding="utf-8") as handle:
-            info = os.fstat(handle.fileno())
-            if (
-                not stat.S_ISREG(info.st_mode)
-                or stat.S_IMODE(info.st_mode) != 0o600
-                or info.st_uid != os.getuid()
-                or info.st_size > 4096
-            ):
-                raise DashScopeError(
-                    "key file must be owned by this user, regular and mode 0600", code="key_file"
-                )
-            key = handle.read(4097).strip()
-            if not key or any(ch.isspace() for ch in key) or not key.isascii():
-                raise DashScopeError(
-                    "key file must contain one nonempty ASCII key", code="key_file"
-                )
-            return key
-    except (OSError, UnicodeError):
+        key = read_owner_only_file(KEY_PATH, encoding="utf-8").strip()
+    except CredentialFileError:
         raise DashScopeError("cannot read ~/.jarvis/dashscope.key", code="key_file") from None
+    if not key or any(ch.isspace() for ch in key) or not key.isascii():
+        raise DashScopeError("key file must contain one nonempty ASCII key", code="key_file")
+    return key
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):

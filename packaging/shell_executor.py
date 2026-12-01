@@ -5,12 +5,39 @@ from __future__ import annotations
 import json
 import os
 import shlex
+import signal
 import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
 from typing import NotRequired, TypedDict
+
+import sandbox_backend
+import subprocess_env
+
+_MAX_OUTPUT = 65536  # 64 KB per captured stream — prevents OOM from runaway subprocesses
+_TRUNCATION_MARKER = "\n[output truncated]\n"
+
+
+def _cap(text: str) -> str:
+    """Bound one captured stream to _MAX_OUTPUT, keeping both ends.
+
+    The head alone is not enough: a failing command prints its summary (and a
+    traceback ends) at the tail. Keep half the budget from each end and mark
+    the cut, so tool_router's own head/tail cut still has a real tail to keep.
+    """
+    if len(text) <= _MAX_OUTPUT:
+        return text
+    budget = _MAX_OUTPUT - len(_TRUNCATION_MARKER)
+    head = budget // 2
+    tail = budget - head
+    return text[:head] + _TRUNCATION_MARKER + text[-tail:]
+
+
+def _cap_with_size(text: str) -> tuple[str, int]:
+    """Return (bounded text, original length) so the loss can be reported."""
+    return _cap(text), len(text)
 
 
 def self_evaluate() -> dict[str, object]:
@@ -19,11 +46,11 @@ def self_evaluate() -> dict[str, object]:
 
     return {
         "module": "shell_executor",
-        "domain": "synchronous argv execution with optional macOS write sandbox and venv pip",
-        "current_version": "shell=False subprocess runner with timeout and Seatbelt write restrictions",
+        "domain": "synchronous argv execution with optional OS write sandbox and venv pip",
+        "current_version": "shell=False subprocess runner with timeout and write restrictions (macOS Seatbelt or Linux bubblewrap)",
         "known_limitations": [
             "allowed_roots constrains cwd only; the argv safety guard cannot authorize arbitrary scripts or interpreters.",
-            "Write sandbox requires macOS sandbox-exec and intentionally permits reads and network access; it is not secret isolation.",
+            "Write sandbox requires macOS sandbox-exec or Linux bubblewrap and intentionally permits reads and network access; it is not secret isolation.",
             "Captured output is unbounded and timeout cleanup does not manage an entire descendant process group.",
             "pip_install executes trusted package code with normal user rights outside the write sandbox.",
         ],
@@ -40,6 +67,17 @@ class ExecutionResult(TypedDict):
     stderr: str
     exit_code: int
     duration_ms: float
+    launched: bool
+    timed_out: NotRequired[bool]
+    # Present only when a stream exceeded _MAX_OUTPUT: the length the command
+    # actually produced, so the audit can record the true loss.
+    stdout_original_bytes: NotRequired[int]
+    stderr_original_bytes: NotRequired[int]
+    # Set only when check_safety itself rejected the command before anything
+    # was launched; distinguishes a real security denial from every other
+    # launched=False cause (missing binary, non-executable, bad cwd, ...),
+    # which are known failures, not security rejections.
+    rejected_by: NotRequired[str]
 
 
 class SafetyResult(TypedDict):
@@ -50,6 +88,11 @@ class SafetyResult(TypedDict):
 class InstallResult(TypedDict):
     success: bool
     output: str
+    launched: bool
+    # Present whenever a subprocess for the probe or the install step was
+    # actually run; absent only when nothing ran at all (e.g. a bad
+    # venv_python path raised before any _run call).
+    exit_code: NotRequired[int]
 
 
 class ShellExecutor:
@@ -92,45 +135,117 @@ class ShellExecutor:
 
     @staticmethod
     def _result(
-        start: float, stdout: str = "", stderr: str = "", code: int = -1
+        start: float,
+        stdout: str = "",
+        stderr: str = "",
+        code: int = -1,
+        *,
+        launched: bool = False,
+        timed_out: bool = False,
+        rejected_by: str | None = None,
+        dropped: dict[str, int] | None = None,
     ) -> ExecutionResult:
-        return {
+        result: ExecutionResult = {
             "stdout": stdout,
             "stderr": stderr,
             "exit_code": code,
             "duration_ms": (time.monotonic() - start) * 1000.0,
+            "launched": launched,
         }
+        for stream, original in (dropped or {}).items():
+            if original > _MAX_OUTPUT:
+                # Report the real size of what the command produced, so the
+                # audit trail says "9 MB trimmed" instead of "65 KB".
+                result[f"{stream}_original_bytes"] = original
+        if timed_out:
+            result["timed_out"] = True
+        if rejected_by is not None:
+            result["rejected_by"] = rejected_by
+        return result
 
     def _run(
         self, argv: list[str], cwd: Path, timeout: int, env: dict[str, str] | None, start: float
     ) -> ExecutionResult:
+        # start_new_session gives the child its own process group, so a deadline
+        # can reclaim descendants too: subprocess.run(timeout=) only SIGKILLs the
+        # direct child, and a backgrounded grandchild kept the pipes, the disk and
+        # the network after we had already reported "timeout".
         try:
-            completed = subprocess.run(
+            process = subprocess.Popen(
                 argv,
                 cwd=cwd,
                 env=env,
-                timeout=timeout,
                 shell=False,
                 stdin=subprocess.DEVNULL,
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                check=False,
                 close_fds=True,
+                start_new_session=True,
             )
-            return self._result(start, completed.stdout, completed.stderr, completed.returncode)
-        except subprocess.TimeoutExpired as exc:
-            output = exc.stdout or ""
-            if isinstance(output, bytes):
-                output = output.decode("utf-8", errors="replace")
-            return self._result(start, output, "timeout")
         except FileNotFoundError as exc:
-            return self._result(start, stderr=str(exc), code=127)
+            # exec never found the target; nothing ran.
+            return self._result(start, stderr=str(exc), code=127, launched=False)
         except PermissionError as exc:
-            return self._result(start, stderr=str(exc), code=126)
-        except (OSError, TypeError, ValueError) as exc:
-            return self._result(start, stderr=str(exc))
+            # exec was refused by the OS; nothing ran.
+            return self._result(start, stderr=str(exc), code=126, launched=False)
+        except OSError as exc:
+            # Popen itself failed: the child never started.
+            return self._result(start, stderr=str(exc), launched=False)
+        except (TypeError, ValueError) as exc:
+            return self._result(start, stderr=str(exc), launched=False)
+        try:
+            try:
+                completed_out, completed_err = process.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                completed_out, completed_err = self._terminate_group(process)
+                stdout, stdout_original = _cap_with_size(completed_out)
+                stderr, stderr_original = _cap_with_size(completed_err)
+                # The child actually started and ran until the deadline: a side
+                # effect cannot be ruled out, unlike a rejection below.
+                return self._result(
+                    start,
+                    stdout,
+                    stderr or "timeout",
+                    launched=True,
+                    timed_out=True,
+                    dropped={"stdout": stdout_original, "stderr": stderr_original},
+                )
+            stdout, stdout_original = _cap_with_size(completed_out)
+            stderr, stderr_original = _cap_with_size(completed_err)
+            return self._result(
+                start,
+                stdout,
+                stderr,
+                process.returncode,
+                launched=True,
+                dropped={"stdout": stdout_original, "stderr": stderr_original},
+            )
+        except OSError as exc:
+            # A post-exec OSError (e.g. a communicate()-stage I/O failure) means
+            # Popen already succeeded: the child may have had a side effect.
+            return self._result(start, stderr=str(exc), launched=True)
+
+    @staticmethod
+    def _terminate_group(process: subprocess.Popen[str]) -> tuple[str, str]:
+        """SIGTERM then SIGKILL the whole process group; return what was captured."""
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+        except OSError:
+            pass
+        try:
+            return process.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            try:
+                return process.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                return "", "timeout"
 
     def execute(
         self, command: str, cwd: str = "", timeout: int = 0, env: dict[str, str] | None = None
@@ -144,15 +259,20 @@ class ShellExecutor:
         try:
             safety = self.check_safety(command)
             if not safety["safe"]:
-                return self._result(start, stderr=safety.get("reason", "unsafe command"))
+                return self._result(
+                    start,
+                    stderr=safety.get("reason", "unsafe command"),
+                    rejected_by="check_safety",
+                )
             argv = shlex.split(command)
             if not argv:
                 raise ValueError("empty command")
-            limit = timeout or self.default_timeout
-            if limit <= 0:
-                raise ValueError("timeout must be positive")
+            limit = max(1, min(timeout or self.default_timeout, 300))
             directory = self._cwd(cwd)
-            child_env = None if env is None else {**os.environ, **env}
+            # Never inherit the full parent environment: only an allowlisted
+            # locale/path/temp-dir base plus the caller's own (itself
+            # credential-scrubbed) overrides ever reach the child.
+            child_env = subprocess_env.scrubbed_env(env, home="sandbox")
         except (OSError, TypeError, ValueError) as exc:
             return self._result(start, stderr=str(exc))
         return self._run(argv, directory, limit, child_env, start)
@@ -166,21 +286,26 @@ class ShellExecutor:
         is the workspace alias; ambiguous duplicate names are rejected. Existing
         directories allow descendants; files/missing leaves allow that exact path.
         The disposable workspace is writable and discarded afterwards. Only listed
-        host paths are writable. Reads/network stay allowed. On macOS Seatbelt
-        enforces writes (symlinks alone do NOT isolate); other OSes fail closed.
+        host paths are writable. Reads/network stay allowed. On macOS Seatbelt and
+        on Linux bubblewrap enforce writes (symlinks alone do NOT isolate); a
+        host with neither fails closed. On Linux a granted file that does not
+        exist yet is created empty for the bind mount and removed again if the
+        command left it empty.
         This is not secret isolation, resource isolation or a PTY session.
         """
         start = time.monotonic()
         try:
             safety = self.check_safety(command)
             if not safety["safe"]:
-                return self._result(start, stderr=safety.get("reason", "unsafe command"))
+                return self._result(
+                    start,
+                    stderr=safety.get("reason", "unsafe command"),
+                    rejected_by="check_safety",
+                )
             argv = shlex.split(command)
             if not argv:
                 raise ValueError("empty command")
-            limit = timeout or self.default_timeout
-            if limit <= 0:
-                raise ValueError("timeout must be positive")
+            limit = max(1, min(timeout or self.default_timeout, 300))
             self._cwd()
             targets: list[Path] = []
             names: set[str] = set()
@@ -193,36 +318,64 @@ class ShellExecutor:
                     raise ValueError("root target or duplicate sandbox alias")
                 names.add(target.name)
                 targets.append(target)
-            if sys.platform != "darwin" or not Path("/usr/bin/sandbox-exec").is_file():
+            seatbelt = sandbox_backend.available()
+            if not seatbelt:
                 return self._result(
-                    start, stderr="sandbox unavailable: macOS sandbox-exec required"
+                    start,
+                    stderr=(
+                        "sandbox unavailable: no OS sandbox backend on this platform "
+                        f"({sandbox_backend.name()} is the only one)"
+                    ),
                 )
-            with tempfile.TemporaryDirectory(prefix="jarvis-shell-") as temporary:
-                workspace = Path(temporary).resolve()
-                for target in targets:
-                    (workspace / target.name).symlink_to(
-                        target, target_is_directory=target.is_dir()
+            created: list[Path] = []
+            try:
+                with tempfile.TemporaryDirectory(prefix="jarvis-shell-") as temporary:
+                    workspace = Path(temporary).resolve()
+                    for target in targets:
+                        (workspace / target.name).symlink_to(
+                            target, target_is_directory=target.is_dir()
+                        )
+                    child_env = subprocess_env.scrubbed_env(
+                        {
+                            "HOME": str(workspace),
+                            "TMPDIR": str(workspace),
+                            "PYTHONDONTWRITEBYTECODE": "1",
+                        }
                     )
-                rules = [f"(subpath {json.dumps(str(workspace), ensure_ascii=False)})"]
-                for target in targets:
-                    kind = "subpath" if target.is_dir() else "literal"
-                    rules.append(f"({kind} {json.dumps(str(target), ensure_ascii=False)})")
-                profile = "\n".join(
-                    [
-                        "(version 1)",
-                        "(allow default)",
-                        "(deny file-write*)",
-                        "(allow file-write* " + " ".join(rules) + ")",
-                    ]
-                )
-                child_env = {
-                    **os.environ,
-                    "HOME": str(workspace),
-                    "TMPDIR": str(workspace),
-                    "PYTHONDONTWRITEBYTECODE": "1",
-                }
-                sandbox_argv = ["/usr/bin/sandbox-exec", "-p", profile, *argv]
-                return self._run(sandbox_argv, workspace, limit, child_env, start)
+                    if seatbelt:
+                        rules = [f"(subpath {json.dumps(str(workspace), ensure_ascii=False)})"]
+                        for target in targets:
+                            kind = "subpath" if target.is_dir() else "literal"
+                            rules.append(
+                                f"({kind} {json.dumps(str(target), ensure_ascii=False)})"
+                            )
+                        profile = "\n".join(
+                            [
+                                "(version 1)",
+                                "(allow default)",
+                                "(deny file-write*)",
+                                "(allow file-write* " + " ".join(rules) + ")",
+                            ]
+                        )
+                        sandbox_argv = ["/usr/bin/sandbox-exec", "-p", profile, *argv]
+                    else:
+                        # A bind mount needs an existing target; Seatbelt's literal
+                        # grant also allowed creating that one missing leaf.
+                        for target in targets:
+                            if not target.exists():
+                                target.touch(mode=0o600, exist_ok=False)
+                                created.append(target)
+                        sandbox_argv = sandbox_backend.wrap(
+                            argv, writable=[workspace, *targets], network=True, chdir=workspace
+                        )
+                    return self._run(sandbox_argv, workspace, limit, child_env, start)
+            finally:
+                for path in created:
+                    try:
+                        if path.is_file() and not path.is_symlink() and path.stat().st_size == 0:
+                            path.unlink()
+                    except OSError:
+                        pass
         except (OSError, TypeError, ValueError) as exc:
             return self._result(start, stderr=str(exc))
 
@@ -243,13 +396,9 @@ class ShellExecutor:
             # the invoked bin/python path, not on its base interpreter target.
             python = os.path.abspath(os.path.expanduser(venv_python or sys.executable))
             directory = self._cwd()
-            # Ignore pip config and inherited redirect flags (PIP_TARGET etc.).
-            child_env = {
-                key: value
-                for key, value in os.environ.items()
-                if not key.startswith(("PIP_", "PYTHON"))
-            }
-            child_env["PIP_CONFIG_FILE"] = os.devnull
+            # Allowlisted base env only; pip's own PIP_*/PYTHON* redirect
+            # flags are never inherited either way, and -I isolates PYTHONPATH.
+            child_env = subprocess_env.scrubbed_env({"PIP_CONFIG_FILE": os.devnull}, home="sandbox")
             probe = self._run(
                 [python, "-I", "-c", "import sys; print(int(sys.prefix != sys.base_prefix))"],
                 directory,
@@ -258,7 +407,12 @@ class ShellExecutor:
                 start,
             )
             if probe["exit_code"] != 0 or probe["stdout"].strip() != "1":
-                return {"success": False, "output": probe["stderr"] or "interpreter is not a venv"}
+                return {
+                    "success": False,
+                    "output": probe["stderr"] or "interpreter is not a venv",
+                    "launched": probe["launched"],
+                    "exit_code": probe["exit_code"],
+                }
             result = self._run(
                 [
                     python,
@@ -281,9 +435,11 @@ class ShellExecutor:
             return {
                 "success": result["exit_code"] == 0,
                 "output": result["stdout"] + result["stderr"],
+                "launched": result["launched"],
+                "exit_code": result["exit_code"],
             }
         except (OSError, TypeError, ValueError) as exc:
-            return {"success": False, "output": str(exc)}
+            return {"success": False, "output": str(exc), "launched": False}
 
     def check_safety(self, command: str) -> SafetyResult:
         """Best-effort destructive-command guard, NOT an authorization boundary.

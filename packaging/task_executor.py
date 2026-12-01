@@ -167,6 +167,10 @@ def execute_task(text: str, model_config: dict[str, Any], key_path: str, data_ro
             root,
             "task-" + uuid.uuid4().hex,
             source_channel="imessage",
+            # 2026-11-27：任务执行根不再部署媒体插件——插件会被 vendor 宿主以绝对路径
+            # import，落点 <root>/engine-home/plugins 在 chat_entry 的四个允许根之外，
+            # 每轮收尾的隔离自检因此必炸（Unexpected external source imported）。
+            media_plugins=False,
         )
         if result.get("generation_degraded"):
             return "任务执行失败：模型生成已降级，任务未完成；请核查执行记录，勿自动重试。"

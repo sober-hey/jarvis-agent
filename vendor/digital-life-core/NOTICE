@@ -1,0 +1,39 @@
+digital-life-core
+=================
+
+The files in this directory are copied from the open-source project
+digital-life-core v1.0.1 (commit d984665ff2e452cf9f57d845cfb93bfb9a64b6b1),
+by mashangshui（温水）, and are used under the MIT License:
+
+  https://github.com/mashangshui/digital-life-core
+
+Copyright (c) 2026 mashangshui（温水） and the digital-life-core contributors.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+Files copied verbatim (do not edit; the differential test pins their hashes):
+  organ-guard.ts
+  organ-compiler.ts
+  self-made-prompt.md
+
+Python translation and parity harness (JARVIS additions, same MIT terms):
+  organ_guard.py          — organ-guard.ts (circuit breaker + L0 safety lock)
+  compile_guidance.py     — organ-compiler.ts (explain/humanize/needsTransform)
+  parity_driver.mjs       — runs the original .ts files under Node for comparison
+  ../../docs/self-skill/SELF_MADE_PROMPT.md — rewritten skill-writing guide

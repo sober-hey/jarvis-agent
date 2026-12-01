@@ -18,7 +18,10 @@ def main() -> int:
     parser.add_argument("--data-root", required=True, type=Path)
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--key-file", required=True, type=Path)
-    parser.add_argument("--port", type=int, default=8765)
+    # ENG-010: this --port feeds default_components()'s Web component, not
+    # the voice gateway; 8765 belongs to the gateway (a separate process this
+    # manifest never includes) and collided with it whenever both ran.
+    parser.add_argument("--port", type=int, default=8767)
     args = parser.parse_args()
     definitions = [
         c

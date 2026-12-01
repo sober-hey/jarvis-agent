@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
+from evidence_support import private_scratch_base
 from inner_loop import MindStore
 from kg_projector import CATEGORY_MAP, SKIP_CATEGORIES, KGProjector
 from knowledge_graph import KG_CATEGORIES, NODE_TYPES, KnowledgeGraph
@@ -18,8 +19,7 @@ from knowledge_graph import KG_CATEGORIES, NODE_TYPES, KnowledgeGraph
 
 class KGProjectorTests(unittest.TestCase):
     def setUp(self):
-        base = Path.home() / ".jarvis"
-        base.mkdir(mode=0o700, exist_ok=True)
+        base = private_scratch_base()
         self.temp = tempfile.TemporaryDirectory(prefix="kg-projector-test-", dir=base)
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)

@@ -13,13 +13,13 @@ scorable cases ask only what a structured ledger asserts, not whether it is true
 from __future__ import annotations
 
 import argparse
-from collections import Counter, defaultdict
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
 import sqlite3
+from collections import Counter, defaultdict
+from pathlib import Path
 from typing import Any
 
 import replay_harness as rh

@@ -2,12 +2,11 @@
 
 import importlib.util
 import json
+import os
 import sys
 import tempfile
 import unittest
-import os
 from pathlib import Path
-
 
 FIXTURE_SERVER = "\"\"\"Local executable protocol fixture, not a third-party MCP integration.\"\"\"\nimport json\nimport os\nimport sys\nimport time\n\ninitialized = False\n\ndef reply(message):\n    print(json.dumps(message), flush=True)\n\nfor line in sys.stdin:\n    request = json.loads(line)\n    method = request.get('method')\n    request_id = request.get('id')\n    params = request.get('params', {})\n    if method == 'notifications/initialized':\n        initialized = True\n        continue\n    if method == 'initialize':\n        reply({'jsonrpc': '2.0', 'id': request_id, 'result': {\n            'protocolVersion': '2024-11-05', 'capabilities': {'tools': {}},\n            'serverInfo': {'name': 'fixture', 'version': '1.0'}}})\n    elif method == 'tools/list':\n        assert initialized, 'client omitted initialized notification'\n        reply({'jsonrpc': '2.0', 'method': 'notifications/message', 'params': {'level': 'info'}})\n        reply({'jsonrpc': '2.0', 'id': request_id, 'result': {'tools': [\n            {'name': 'echo', 'description': 'Return arguments', 'inputSchema': {'type': 'object'}}]}})\n    elif method == 'tools/call':\n        args = params['arguments']\n        if args.get('pause'):\n            time.sleep(args['pause'])\n        if args.get('rpc_error'):\n            reply({'jsonrpc': '2.0', 'id': request_id, 'error': {'code': -32602, 'message': 'invalid parameters'}})\n        elif args.get('tool_error'):\n            reply({'jsonrpc': '2.0', 'id': request_id, 'result': {'isError': True, 'content': [{'type': 'text', 'text': 'fixture failure'}]}})\n        else:\n            reply({'jsonrpc': '2.0', 'id': request_id, 'result': {\n                'content': [{'type': 'text', 'text': json.dumps(args)}],\n                'env': os.getenv('MCP_FIXTURE_ENV'), 'pid': os.getpid()}})\n"
 
@@ -15,6 +14,37 @@ FIXTURE_SERVER = "\"\"\"Local executable protocol fixture, not a third-party MCP
 def _fixture_server(root):
     path = Path(root) / "fixture_server.py"
     path.write_text(FIXTURE_SERVER, encoding="utf-8")
+    return str(path)
+
+
+ENV_PROBE_SERVER = """\"\"\"Reports its own environment variable names; not a third-party MCP integration.\"\"\"
+import json
+import os
+import sys
+
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request.get("method")
+    request_id = request.get("id")
+    if method == "notifications/initialized":
+        continue
+    if method == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": request_id, "result": {
+            "protocolVersion": "2024-11-05", "capabilities": {"tools": {}},
+            "serverInfo": {"name": "env-probe", "version": "1.0"}}}), flush=True)
+    elif method == "tools/list":
+        print(json.dumps({"jsonrpc": "2.0", "id": request_id, "result": {"tools": [
+            {"name": "probe", "description": "report env keys", "inputSchema": {"type": "object"}}]}}), flush=True)
+    elif method == "tools/call":
+        print(json.dumps({"jsonrpc": "2.0", "id": request_id, "result": {
+            "content": [{"type": "text", "text": "ok"}],
+            "env_keys": sorted(os.environ.keys())}}), flush=True)
+"""
+
+
+def _env_probe_server(root):
+    path = Path(root) / "env_probe_server.py"
+    path.write_text(ENV_PROBE_SERVER, encoding="utf-8")
     return str(path)
 
 
@@ -54,8 +84,9 @@ class ConfigurationTests(unittest.TestCase):
 
 class LifecycleTests(unittest.TestCase):
     def test_real_stdio_discovery_call_and_shutdown(self):
-        from mcp_bridge import MCPBridge
         import os
+
+        from mcp_bridge import MCPBridge
 
         with tempfile.TemporaryDirectory(dir=os.environ["TMPDIR"]) as root:
             bridge = MCPBridge(Path(root) / "servers.json")
@@ -95,8 +126,9 @@ class LifecycleTests(unittest.TestCase):
                 bridge.disconnect_all()
 
     def test_replace_and_remove_disconnect_live_servers(self):
-        from mcp_bridge import MCPBridge
         import os
+
+        from mcp_bridge import MCPBridge
 
         with tempfile.TemporaryDirectory(dir=os.environ["TMPDIR"]) as root:
             bridge = MCPBridge(Path(root) / "servers.json")
@@ -243,6 +275,7 @@ class EdgeCases(unittest.TestCase):
         self.assertLess(elapsed, 34)
         self.assertIn("timed out", result["error"])
         self.assertIn("not retried", result["error"])
+        self.assertEqual(result["status"], "unknown", result)
         self.assertFalse(self.bridge.list_servers()[0]["connected"])
         print(f"READ_TIMEOUT elapsed={elapsed:.3f}s error={result['error']}")
 
@@ -256,16 +289,72 @@ class EdgeCases(unittest.TestCase):
         self.assertGreaterEqual(elapsed, 29)
         self.assertLess(elapsed, 34)
         self.assertIn("timed out", result["error"])
+        self.assertEqual(result["status"], "unknown", result)
         self.assertFalse(self.bridge.list_servers()[0]["connected"])
         print(f"WRITE_TIMEOUT elapsed={elapsed:.3f}s error={result['error']}")
 
 
+class CredentialBoundaryTests(unittest.TestCase):
+    def test_declared_env_passes_through_but_ambient_credentials_are_scrubbed(self):
+        from unittest.mock import patch
+
+        from mcp_bridge import MCPBridge
+
+        with tempfile.TemporaryDirectory(dir=os.environ["TMPDIR"]) as root:
+            bridge = MCPBridge(Path(root) / "servers.json")
+            bridge.add_server(
+                "probe",
+                sys.executable,
+                args=["-B", _env_probe_server(root)],
+                env={"MCP_PROBE_DECLARED": "declared-value"},
+            )
+            with patch.dict(os.environ, {"FAKE_MCP_API_KEY": "fake-secret-value-123456"}):
+                try:
+                    self.assertTrue(bridge.connect("probe")["connected"])
+                    result = bridge.call_tool("probe", "probe", {})
+                finally:
+                    bridge.disconnect_all()
+            self.assertEqual(result["error"], "", result)
+            keys = result["result"]["env_keys"]
+            self.assertIn("MCP_PROBE_DECLARED", keys)
+            self.assertNotIn("FAKE_MCP_API_KEY", keys)
+            self.assertIn("PATH", keys)
+
+    def test_declared_credential_looking_env_is_registered_for_output_redaction(self):
+        # MINOR: mcp_add_server is itself a model-callable tool, so a
+        # credential-looking declared env value is not assumed to be
+        # operator-authored; it must still be registered so that if the
+        # server ever echoes it back, later redaction passes strip it.
+        from unittest.mock import patch
+
+        import subprocess_env
+        from mcp_bridge import MCPBridge
+
+        declared_secret = "fake-declared-mcp-token-7890123"
+        with (
+            patch.object(subprocess_env, "_registered_secrets", set()),
+            tempfile.TemporaryDirectory(dir=os.environ["TMPDIR"]) as root,
+        ):
+            bridge = MCPBridge(Path(root) / "servers.json")
+            bridge.add_server(
+                "probe",
+                sys.executable,
+                args=["-B", _env_probe_server(root)],
+                env={"MCP_PROBE_API_TOKEN": declared_secret},
+            )
+            try:
+                self.assertTrue(bridge.connect("probe")["connected"])
+            finally:
+                bridge.disconnect_all()
+            self.assertIn(declared_secret, subprocess_env.known_credential_values())
+
+
 class SelfEvaluationTests(unittest.TestCase):
     def test_module_hook_is_offline_and_describes_real_limits(self):
-        import builtins
         from contextlib import ExitStack
         from datetime import UTC, datetime, timedelta
         from unittest.mock import patch
+
         import mcp_bridge as module
 
         hook = getattr(module, "self_evaluate", None)

@@ -15,7 +15,12 @@ from contextlib import AbstractContextManager, contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import ClassVar, Self, cast
+from typing import ClassVar, cast
+
+try:
+    from typing import Self
+except ImportError:
+    from typing import Self
 
 if __package__:
     from .skill_manifest import SkillManifest, compare, validate_name
@@ -116,10 +121,30 @@ def _encode(manifest: SkillManifest) -> str:
     return json.dumps(snapshot.to_dict(), sort_keys=True, ensure_ascii=False, allow_nan=False)
 
 
+#: macOS 上属于系统自身的符号链接前缀（与 product_home 同一口径）。
+_SYSTEM_ALIASES = {"/var": "/private/var", "/tmp": "/private/tmp",
+                   "/etc": "/private/etc"}
+
+
+def _is_system_alias(component: Path) -> bool:
+    target = _SYSTEM_ALIASES.get(str(component))
+    if target is None:
+        return False
+    try:
+        return os.path.realpath(str(component)) == target
+    except OSError:
+        return False
+
+
 def _check_path(path: Path) -> None:
-    """Reject symlinks in the database path, including parent components."""
+    """Reject symlinks in the database path, including parent components.
+
+    2026-11-16 自查：系统别名（/var、/tmp、/etc）不算——macOS 的临时目录
+    `TMPDIR=/var/folders/...` 里 /var 就是 /private/var 的符号链接，原来一律拒绝，
+    导致技能库等模块在临时目录下一律起不来（单跑 35 项全红）。用户自建软链仍然拒绝。
+    """
     for component in (*reversed(path.parents), path):
-        if component.is_symlink():
+        if component.is_symlink() and not _is_system_alias(component):
             raise ValueError(f"symlink database path is not allowed: {component}")
     for suffix in ("-journal", "-wal", "-shm"):
         if Path(str(path) + suffix).is_symlink():

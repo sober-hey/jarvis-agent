@@ -10,6 +10,7 @@ import json
 import sys
 import threading
 import time
+from datetime import UTC
 from pathlib import Path
 
 from affect_engine import AffectEngine
@@ -53,7 +54,7 @@ def main() -> None:
 
 def self_evaluate() -> dict[str, object]:
     """Inspect fixture dependencies without running its server/state entrypoint."""
-    from datetime import datetime, timezone
+    from datetime import datetime
 
     return {
         "module": "verify_avatar_web",
@@ -68,7 +69,7 @@ def self_evaluate() -> dict[str, object]:
         "improvement_directions": [
             "Keep browser acceptance evidence isolated and check cleanup in the explicit fixture runner."
         ],
-        "last_evaluated_at": datetime.now(timezone.utc).isoformat(),
+        "last_evaluated_at": datetime.now(UTC).isoformat(),
         "runtime_verified": False,
         "scope": "offline fixture dependency inspection only",
         "fixture_only": True,

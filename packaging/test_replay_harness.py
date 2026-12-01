@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
-from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 
@@ -23,8 +22,8 @@ class ReplayTests(unittest.TestCase):
 
     def make_sources(self):
         import inner_loop
-        import product_memory
         import knowledge_graph
+        import product_memory
 
         # Only constructors' root policy is bypassed for synthetic fixtures in
         # scratch; production replay validates its own private roots separately.
@@ -155,8 +154,8 @@ class ReplayTests(unittest.TestCase):
         return {"mind": store.path, "memory": memory.path, "graph": graph.path}
 
     def test_builder_is_deterministic_has_six_types_and_no_model(self):
-        import replay_harness as rh
         import build_replay_set as builder
+        import replay_harness as rh
 
         sources = self.make_sources()
         with patch.object(rh, "PRIVATE_HOME", self.home):
@@ -178,8 +177,8 @@ class ReplayTests(unittest.TestCase):
         )
 
     def test_as_of_high_watermark_excludes_future_rows_and_metrics_are_content_free(self):
-        import replay_harness as rh
         import build_replay_set as builder
+        import replay_harness as rh
 
         sources = self.make_sources()
         with patch.object(rh, "PRIVATE_HOME", self.home):
@@ -207,8 +206,8 @@ class ReplayTests(unittest.TestCase):
             self.assertNotIn("synthetic", json.dumps(report, ensure_ascii=False))
 
     def test_write_and_load_are_private_and_integrity_checked(self):
-        import replay_harness as rh
         import build_replay_set as builder
+        import replay_harness as rh
 
         sources = self.make_sources()
         with patch.object(rh, "PRIVATE_HOME", self.home):

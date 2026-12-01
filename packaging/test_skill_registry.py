@@ -1,14 +1,18 @@
 """Migrated isolated runtime acceptance tests; no production databases."""
 
 from __future__ import annotations
+
 import importlib
-from pathlib import Path
+import os
 import tempfile
 import unittest
-from dataclasses import FrozenInstanceError, replace
+from dataclasses import replace
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-SCRATCH = Path("/Volumes/扩展硬盘/hermes/.hermes/cache/scratch/wave2-cognition")
+SCRATCH = (
+    Path(os.environ.get("TMPDIR") or tempfile.gettempdir()) / "jarvis-test-wave2-cognition"
+)
 SCRATCH.mkdir(parents=True, exist_ok=True)
 
 
@@ -61,6 +65,7 @@ class MetadataEvaluationTests(unittest.TestCase):
         import builtins
         from datetime import datetime
         from unittest.mock import patch
+
         import skill_registry as module
 
         self.assertTrue(callable(getattr(module, "self_evaluate", None)))
@@ -163,6 +168,7 @@ class RegistryBehaviorTests(unittest.TestCase):
 
     def test_foreign_database_is_not_modified(self):
         import sqlite3
+
         from skill_registry import SkillRegistry
 
         foreign = self.path.with_name("foreign.db")

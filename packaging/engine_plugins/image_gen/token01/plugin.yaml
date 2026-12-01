@@ -1,0 +1,7 @@
+name: token01
+version: 0.1.0
+description: Token01 image generation (Doubao Seedream)
+author: JARVIS
+kind: backend
+requires_env:
+  - JARVIS_TOKEN01_KEY

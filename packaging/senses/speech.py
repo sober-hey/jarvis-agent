@@ -10,7 +10,7 @@ from .base import Adapter, CursorStore, SenseEvent, digest, number, parse_time
 
 def self_evaluate() -> dict[str, object]:
     """Describe transcript reduction without loading recordings or ASR models."""
-    from datetime import UTC
+    from datetime import UTC, datetime
 
     return {
         "module": "senses.speech",

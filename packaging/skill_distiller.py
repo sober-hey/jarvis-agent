@@ -33,6 +33,97 @@ if TYPE_CHECKING:
         from skill_loader import SkillLoader
 
 
+# Provenance vocabulary. ``skill_review.Proposal.external`` understands exactly
+# these strings; an unrecognised basis is treated as "not a trustworthy
+# judgement" and therefore as external (fail-closed).
+PROVENANCE_BASES = ("trace_internal", "tool_output_web", "tool_output_email", "unknown")
+EXTERNAL_PROVENANCE_BASES = ("tool_output_web", "tool_output_email")
+
+# Only unambiguous underscore-style tool names are listed: ordinary prose such
+# as "run it in the terminal" must never be mistaken for tool evidence.
+_WEB_TOOL_TOKENS = (
+    "web_search",
+    "web_fetch",
+    "web_extract",
+    "search_web",
+    "fetch_url",
+    "open_url",
+    "read_url",
+    "browse_url",
+    "browser_navigate",
+    "http_get",
+)
+_EMAIL_TOOL_TOKENS = (
+    "read_email",
+    "send_email",
+    "list_email",
+    "search_email",
+    "fetch_email",
+    "gmail_read",
+    "gmail_search",
+    "imap_fetch",
+    "smtp_send",
+    "mailbox_read",
+)
+_INTERNAL_TOOL_TOKENS = (
+    "read_file",
+    "write_file",
+    "search_files",
+    "list_directory",
+    "apply_patch",
+    "execute_code",
+    "tool_router",
+    "skill_loader",
+    "skill_registry",
+    "run_tests",
+)
+_URL_HOST_RE = re.compile(r"\bhttps?://([A-Za-z0-9.\-]+(?::\d+)?)", re.IGNORECASE)
+_EMAIL_HEADER_RE = re.compile(
+    r"(?im)^[ \t]*(from|to|cc|bcc|subject|message-id|received|reply-to|return-path|sender)"
+    r"[ \t]*:"
+)
+_PROVENANCE_EVIDENCE_LIMIT = 20
+
+
+def _token_hits(text: str, tokens: tuple[str, ...]) -> list[str]:
+    return [
+        token
+        for token in tokens
+        if re.search(rf"(?<![A-Za-z0-9_]){re.escape(token)}(?![A-Za-z0-9_])", text, re.I)
+    ]
+
+
+def classify_provenance(description: object, result: object) -> dict[str, object]:
+    """Judge whether the proposal evidence came from an external source.
+
+    Only facts that appear literally in the trace are used: URL hosts, mail
+    headers and known tool names.  There is no scoring or "looks external"
+    heuristic: when no fact decides the question the basis is ``unknown`` and
+    the proposal is *reported* as external (fail-closed), because a false
+    "internal" would disable the external-origin hard rules.
+    """
+    text = "\n".join(part for part in (description, result) if isinstance(part, str))
+    web_facts = [f"url_host:{host}" for host in set(_URL_HOST_RE.findall(text)) if host]
+    web_facts += [f"tool:{name}" for name in _token_hits(text, _WEB_TOOL_TOKENS)]
+    email_facts = [f"email_header:{match.lower()}" for match in _EMAIL_HEADER_RE.findall(text)]
+    email_facts += [f"tool:{name}" for name in _token_hits(text, _EMAIL_TOOL_TOKENS)]
+    internal_facts = [f"tool:{name}" for name in _token_hits(text, _INTERNAL_TOOL_TOKENS)]
+    if web_facts:
+        basis, external, facts = "tool_output_web", True, web_facts
+    elif email_facts:
+        basis, external, facts = "tool_output_email", True, email_facts
+    elif internal_facts:
+        basis, external, facts = "trace_internal", False, internal_facts
+    else:
+        basis, external, facts = "unknown", True, []
+    evidence = sorted({fact.lower() if fact.startswith("url_host:") else fact for fact in facts})
+    return {
+        "external_source": external,
+        "provenance_basis": basis,
+        "provenance_evidence": evidence[:_PROVENANCE_EVIDENCE_LIMIT],
+    }
+
+
 class SkillDistiller:
     """Create review-only proposals, never automatically activate them."""
 
@@ -128,9 +219,9 @@ class SkillDistiller:
         lock_dir = root / ".distillation-locks"
         try:
             lock_dir.mkdir(mode=0o700)
-        except FileExistsError:
+        except FileExistsError as exc:
             if lock_dir.is_symlink() or not lock_dir.is_dir():
-                raise ValueError("unsafe distillation lock directory")
+                raise ValueError("unsafe distillation lock directory") from exc
         if stat.S_IMODE(lock_dir.stat().st_mode) != 0o700:
             raise ValueError("distillation locks must be private")
         fd = os.open(lock_dir / (digest + ".lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
@@ -237,6 +328,9 @@ class SkillDistiller:
             "manifest_checksum": manifest.checksum,
             "implementation_sha256": hashlib.sha256(code.encode("utf-8")).hexdigest(),
             "requires_review": True,
+            # Provenance is decided from the trace, never from the model reply:
+            # a proposal may not vouch for its own origin.
+            **classify_provenance(task["description"], task["result"]),
         }
         directory = root / name
         try:

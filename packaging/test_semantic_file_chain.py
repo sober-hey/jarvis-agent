@@ -22,7 +22,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 class SemanticChainTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.temp = tempfile.TemporaryDirectory(prefix="jarvis-semantic-", dir="/Users/sober")
+        self.temp = tempfile.TemporaryDirectory(prefix="jarvis-semantic-", dir=Path.home())
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.source = self.root / "uploaded.md"
@@ -126,6 +126,48 @@ class SemanticChainTests(unittest.TestCase):
         )
         self.assertEqual(result["status"], "blocked")
         self.assertFalse((self.root / "file-chains" / record["task_id"] / "candidate.md").exists())
+
+    def test_proven_not_dispatched_is_blocked_not_a_permanent_unknown(self) -> None:
+        class Refused(Exception):
+            not_dispatched = True
+
+        def refused(prompt: str, attempt_id: str) -> str:
+            raise Refused("prompt rejected before dispatch")
+
+        record = self.create(key="refused-generate")
+        result = self.chain.resume_semantic(
+            self.root, record["task_id"], generate=refused, lookup=self.no_receipt
+        )
+        self.assertEqual(
+            (result["status"], result["stage"], result["error"]),
+            ("blocked", "model_not_dispatched", "model_local_invalid"),
+        )
+
+        # Resume path: the attempt started, the launcher later proves it never left.
+        record = self.create(key="refused-lookup")
+
+        def lost(prompt: str, attempt_id: str) -> str:
+            raise RuntimeError("provider transport failed")
+
+        first = self.chain.resume_semantic(
+            self.root, record["task_id"], generate=lost, lookup=self.no_receipt
+        )
+        self.assertEqual(first["status"], "unknown")
+
+        def lookup_refused(attempt_id: str) -> str | None:
+            raise Refused("attempt was local_invalid")
+
+        result = self.chain.resume_semantic(
+            self.root, record["task_id"], generate=self.never_generate, lookup=lookup_refused
+        )
+        self.assertEqual(result["status"], "blocked")
+
+        # A plain transport error stays unknown and is never resent.
+        record = self.create(key="plain-error")
+        result = self.chain.resume_semantic(
+            self.root, record["task_id"], generate=lost, lookup=self.no_receipt
+        )
+        self.assertEqual(result["status"], "unknown")
 
     def test_local_model_receipt_recovers_when_provider_lookup_unavailable(self) -> None:
         record = self.create(key="local-receipt")

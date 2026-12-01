@@ -10,6 +10,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from evidence_support import private_scratch_base
+
 
 class KnowledgeGraphTests(unittest.TestCase):
     def setUp(self):
@@ -18,8 +20,10 @@ class KnowledgeGraphTests(unittest.TestCase):
         )
         from knowledge_graph import KnowledgeGraph
 
-        base = Path("/Users/sober/.jarvis")
-        base.mkdir(mode=0o700, exist_ok=True)
+        # The store refuses shared temp trees, so keep fixtures under a private
+        # directory owned by the current user (mkdtemp => 0700), never a
+        # hardcoded account path such as /Users/<name>/.jarvis.
+        base = private_scratch_base()
         self.temp = tempfile.TemporaryDirectory(prefix="kg-tests-", dir=base)
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
@@ -293,6 +297,200 @@ class KnowledgeGraphTests(unittest.TestCase):
         )
         self.kg.auto_link()
         self.assertEqual(self.kg.get_all_edges(), [edge])
+
+    def test_auto_link_nodes_applies_same_rules_without_whole_graph_snapshot(self):
+        """Audit MEM-005: the bounded incremental path reproduces auto_link's
+        correlate/precedes rules for a batch of just-written nodes, never
+        touching _snapshot (the full nodes+edges materialization) or the
+        whole-graph auto_link method."""
+        from unittest.mock import patch
+
+        a = self.node(
+            "a", category="habit", evidence_ids=["e1", "e2"], origin_table="manual", origin_id="a"
+        )
+        b = self.node("b", category="habit", evidence_ids=["e2", "e3"])
+        c = self.node("a", category="habit", evidence_ids=["e1"])
+        behavior = self.node(
+            "late_night",
+            node_type="behavior_pattern",
+            category="habit",
+            metadata={"event_time": "2026-10-19T01:00:00+08:00"},
+            evidence_ids=["eb"],
+        )
+        health = self.node(
+            "high_hr",
+            node_type="health_event",
+            category="health",
+            metadata={"event_time": "2026-10-19T02:00:00+08:00"},
+            evidence_ids=["eh"],
+        )
+        boom = AssertionError("whole-graph auto_link path must not run")
+        with (
+            patch.object(type(self.kg), "_snapshot", side_effect=boom),
+            patch.object(type(self.kg), "auto_link", side_effect=boom),
+        ):
+            result = self.kg.auto_link_nodes([a, b, c, behavior, health])
+        self.assertEqual(result, {"added": 2, "updated": 0, "removed": 0})
+        edges = self.kg.get_all_edges()
+        correlated = [e for e in edges if e["edge_type"] == "correlates_with"]
+        self.assertTrue(
+            any(
+                set((e["from_node"], e["to_node"])) == {a, b} and e["evidence_ids"] == ["e2"]
+                for e in correlated
+            )
+        )
+        self.assertFalse(any(set((e["from_node"], e["to_node"])) == {a, c} for e in correlated))
+        causal = [e for e in edges if e["edge_type"] == "precedes"]
+        self.assertEqual(len(causal), 1)
+        self.assertEqual((causal[0]["from_node"], causal[0]["to_node"]), (behavior, health))
+        self.assertLessEqual(causal[0]["confidence"], 0.3)
+        # Idempotent re-run with no changes: added/updated/removed all zero.
+        with (
+            patch.object(type(self.kg), "_snapshot", side_effect=boom),
+            patch.object(type(self.kg), "auto_link", side_effect=boom),
+        ):
+            self.assertEqual(
+                self.kg.auto_link_nodes([a, b, c, behavior, health]),
+                {"added": 0, "updated": 0, "removed": 0},
+            )
+        self.assertEqual(edges, self.kg.get_all_edges())
+
+    def test_auto_link_nodes_retracts_stale_edge_scoped_to_focus(self):
+        from unittest.mock import patch
+
+        a = self.node(
+            "a", category="habit", evidence_ids=["e1"], origin_table="manual", origin_id="a"
+        )
+        b = self.node("b", category="habit", evidence_ids=["e1"])
+        self.kg.auto_link_nodes([a, b])
+        self.assertEqual(len(self.kg.get_all_edges()), 1)
+        # Re-origin "a" (same node id) with no shared evidence any more.
+        self.node("a", category="habit", evidence_ids=[], origin_table="manual", origin_id="a")
+        with patch.object(
+            type(self.kg), "_snapshot", side_effect=AssertionError("no full scan")
+        ):
+            result = self.kg.auto_link_nodes([a])
+        self.assertEqual(result, {"added": 0, "updated": 0, "removed": 1})
+        self.assertEqual(self.kg.get_all_edges(), [])
+
+    def test_auto_link_nodes_candidate_work_has_a_fixed_ceiling(self):
+        """A large pool of unrelated same-category nodes must not change the
+        bounded result of linking one small, genuinely related pair: every
+        neighbour query is LIMIT-bounded and keyed off the focus node, never
+        a whole-graph scan (audit MEM-005)."""
+        from unittest.mock import patch
+
+        for i in range(300):
+            self.node(f"noise-{i}", category="habit", evidence_ids=[f"noise-{i}"])
+        x = self.node("x", category="habit", evidence_ids=["shared"])
+        y = self.node("y", category="habit", evidence_ids=["shared"])
+        with patch.object(
+            type(self.kg), "_snapshot", side_effect=AssertionError("no full scan")
+        ):
+            result = self.kg.auto_link_nodes([x, y])
+        self.assertEqual(result, {"added": 1, "updated": 0, "removed": 0})
+        self.assertEqual(len(self.kg.get_all_edges()), 1)
+
+    def test_auto_link_nodes_ignores_unknown_and_empty_ids(self):
+        self.assertEqual(
+            self.kg.auto_link_nodes(["missing-node-id", ""]),
+            {"added": 0, "updated": 0, "removed": 0},
+        )
+        self.assertEqual(self.kg.auto_link_nodes([]), {"added": 0, "updated": 0, "removed": 0})
+
+
+class RelevantNodesTests(unittest.TestCase):
+    """MEM-001: lightweight bounded read for prompt context (fictional data)."""
+
+    def setUp(self):
+        from unittest.mock import patch
+
+        from knowledge_graph import KnowledgeGraph
+
+        folder = tempfile.TemporaryDirectory(prefix="kg-relevant-")
+        self.addCleanup(folder.cleanup)
+        root = Path(folder.name)
+        with patch("product_home.validate_root", return_value=root):
+            self.kg = KnowledgeGraph(root)
+
+    def test_ranked_by_match_without_snapshot_or_auto_link(self):
+        from unittest.mock import patch
+
+        weak = self.kg.add_node("fact", "habit", "fictional-a", "散步", 0.9, "observed")
+        strong = self.kg.add_node("fact", "habit", "fictional-b", "晚饭后散步", 0.6, "observed")
+        self.kg.add_node("observation", "event", "fictional-c", "晚饭后散步", 0.9, "observed")
+        retired = self.kg.add_node(
+            "hypothesis",
+            "habit",
+            "fictional-d",
+            "晚饭后散步",
+            0.9,
+            "hypothesis",
+            metadata={"active": False},
+        )
+        self.kg.add_node("fact", "work", "fictional-e", "写报告", 0.9, "observed")
+        boom = AssertionError("full-graph path must not run")
+        with (
+            patch.object(type(self.kg), "_snapshot", side_effect=boom),
+            patch.object(type(self.kg), "auto_link", side_effect=boom),
+        ):
+            found = self.kg.relevant_nodes("今晚饭后去散步", limit=5)
+        self.assertEqual([n["id"] for n in found], [strong, weak])
+        self.assertNotIn(retired, [n["id"] for n in found])
+        self.assertTrue(all(n["match_score"] > 0 for n in found))
+        self.assertEqual(self.kg.relevant_nodes("的", limit=5), [])
+
+    def test_probe_is_capped_newest_first(self):
+        ids = [
+            self.kg.add_node("fact", "habit", f"fictional-{i}", "虚构散步记录", 0.8, "observed")
+            for i in range(30)
+        ]
+        found = self.kg.relevant_nodes("散步", limit=30, candidate_cap=5)
+        self.assertEqual({n["id"] for n in found}, set(ids[-5:]))
+
+    def test_type_filter_applies_before_the_candidate_limit(self):
+        """MEM-001 regression: a flood of newer observation nodes (a type never
+        requested) must not crowd a real fact out of the newest-first probe
+        window before type filtering ever runs."""
+        fact = self.kg.add_node("fact", "habit", "fictional-old-fact", "晚饭后散步", 0.9, "observed")
+        for i in range(100):
+            self.kg.add_node(
+                "observation", "event", f"fictional-obs-{i}", "晚饭后散步", 0.9, "observed"
+            )
+        found = self.kg.relevant_nodes("晚饭后散步", limit=6, candidate_cap=48)
+        self.assertIn(fact, [n["id"] for n in found])
+
+    def test_confidence_floor_excludes_low_confidence_nodes(self):
+        strong = self.kg.add_node("fact", "habit", "fictional-strong", "晚间阅读", 0.9, "observed")
+        weak = self.kg.add_node("fact", "habit", "fictional-weak", "晚间阅读", 0.4, "observed")
+        found = self.kg.relevant_nodes("晚间阅读", limit=6)
+        ids = [n["id"] for n in found]
+        self.assertIn(strong, ids)
+        self.assertNotIn(weak, ids)
+
+    def test_only_confirmed_hypotheses_are_recalled(self):
+        confirmed = self.kg.add_node(
+            "hypothesis",
+            "habit",
+            "fictional-confirmed",
+            "周末爬山",
+            0.8,
+            "hypothesis",
+            metadata={"status": "confirmed"},
+        )
+        pending = self.kg.add_node(
+            "hypothesis",
+            "habit",
+            "fictional-pending",
+            "周末爬山",
+            0.8,
+            "hypothesis",
+            metadata={"status": "pending"},
+        )
+        found = self.kg.relevant_nodes("周末爬山", limit=6)
+        ids = [n["id"] for n in found]
+        self.assertIn(confirmed, ids)
+        self.assertNotIn(pending, ids)
 
 
 if __name__ == "__main__":

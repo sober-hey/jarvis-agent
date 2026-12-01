@@ -5,5 +5,37 @@
   "pitch": 1.05,
   "format": "pcm",
   "sample_rate": 16000,
-  "instruction": "像一位跟了多年的管家在跟主人说话：沉稳、克制、带一点温度，句尾略收，不急不拖"
+  "instruction": "像一位跟了多年的管家在跟主人说话：沉稳、克制、带一点温度，句尾略收，不急不拖",
+  "timbre_fx": "none",
+  "asr_fallback": "sensevoice",
+  "asr_affect": "off",
+  "asr_fallback_timeout_seconds": 30,
+  "english_voice": {
+    "engine": "none"
+  },
+  "asr_model_dir": "/Volumes/扩展硬盘/软件开发/JARVIS/models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17",
+  "duplex": {
+    "active": "cascade",
+    "fallback": [
+      "mosslive",
+      "cascade"
+    ],
+    "max_sessions": 1,
+    "providers": {
+      "mosslive": {
+        "model": "moss-live-1.0",
+        "key_file": "~/.jarvis/moss.key",
+        "voice_id": null,
+        "memory_scope": "session",
+        "send_timezone": false,
+        "max_result_chars": 2000
+      }
+    },
+    "cost": {
+      "currency": "CNY",
+      "monthly_limit": 500,
+      "warn_ratio": 0.8,
+      "price_per_minute": 0
+    }
+  }
 }

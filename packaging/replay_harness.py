@@ -8,17 +8,17 @@ builder), write/load replay, BaselineAdapter, and evaluate.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from datetime import UTC, datetime
 import hashlib
 import json
 import math
 import os
-from pathlib import Path
 import sqlite3
 import stat
 import time
 from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
@@ -314,17 +314,18 @@ class BaselineAdapter:
         if self._runtime is not None:
             return self._runtime
         import tempfile
-        import product_home
+
         import build_replay_set
-        import inner_loop
-        import product_memory
         import curiosity
+        import inner_loop
         import knowledge_graph
+        import product_home
+        import product_memory
 
         root = Path(tempfile.mkdtemp(prefix="context-p0-adapter-", dir=PRIVATE_HOME))
         os.chmod(root, 0o700)
         try:
-            paths = build_replay_set.materialize_filtered(self.document, root)
+            build_replay_set.materialize_filtered(self.document, root)
             from unittest.mock import patch
 
             with patch.object(

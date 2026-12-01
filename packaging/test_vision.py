@@ -10,10 +10,10 @@ import os
 import subprocess
 import tempfile
 import unittest
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock, patch
-from datetime import UTC, datetime
 
 
 def assert_evaluation(test: unittest.TestCase, hook: Any, module: str) -> dict[str, Any]:
@@ -55,8 +55,9 @@ def assert_evaluation(test: unittest.TestCase, hook: Any, module: str) -> dict[s
     test.assertEqual(hook()["known_limitations"], original)
     report["known_limitations"] = original
     # Gate against borrowing another component's hook or obvious placeholders.
-    from integration_registry import REGISTRY
     from dataclasses import replace
+
+    from integration_registry import REGISTRY
 
     component = replace(REGISTRY.get(module), source_paths=(module + ".py",))
     test.assertTrue(REGISTRY._has_self_evaluate(component))

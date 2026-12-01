@@ -109,7 +109,7 @@ env -i \
   UV_PROJECT_ENVIRONMENT="$DEST" \
   UV_PYTHON_DOWNLOADS=never \
   UV_HTTP_TIMEOUT=40 \
-  UV_HTTP_RETRIES=1 \
+  UV_HTTP_RETRIES="${UV_HTTP_RETRIES:-1}" \
   UV_CONCURRENT_DOWNLOADS=4 \
   UV_CONCURRENT_BUILDS=1 \
   PYTHONDONTWRITEBYTECODE=1 \
@@ -120,9 +120,12 @@ env -i \
     --no-python-downloads --python "$BASE" --link-mode copy --color never
 
 say "3b/5 补装产品侧依赖（上游锁文件里没有，但产品代码要 import）"
+# 锁外依赖可用 JARVIS_PIP_INDEX 指定镜像（ECS 上 pypi.org 直连会卡死）；
+# 它在 env -i 之外由本 shell 展开，所以能穿过环境清空。
 env -i HOME="$SCRATCH/home" PATH="/usr/bin:/bin" TMPDIR="$SCRATCH/tmp" \
   UV_CACHE_DIR="$SCRATCH/cache/uv" \
   "$UV" pip install --python "$DEST/bin/python3" --color never \
+    ${JARVIS_PIP_INDEX:+--default-index "$JARVIS_PIP_INDEX"} \
     "numpy>=2,<3" "pandas>=2.2,<3" "sherpa-onnx>=1.13,<2" \
     "websockets>=15,<17" "httpx>=0.27,<1" "ddgs>=9,<10"
 
@@ -135,7 +138,7 @@ say "5/5 导入冒烟 + 记录"
 check_runtime "$DEST"
 
 RECORD="$REPO/packaging/runtime/BUILD_RECORD.json"
-python3 - "$DEST" "$RECORD" "$BASE" <<'PY'
+"$DEST/bin/python3" - "$DEST" "$RECORD" "$BASE" <<'PY'
 import json, subprocess, sys, time
 
 dest, record, base = sys.argv[1], sys.argv[2], sys.argv[3]

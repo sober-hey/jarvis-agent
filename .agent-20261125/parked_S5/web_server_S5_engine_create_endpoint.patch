@@ -1,0 +1,201 @@
+--- .agent-20261125/before/packaging__web_server.py	2026-11-24 11:57:44
++++ packaging/web_server.py	2026-11-25 18:11:53
+@@ -134,6 +134,17 @@
+ VOICE_ASR_RATE_LIMIT = 10
+ VOICE_RATE_WINDOW_SECONDS = 60.0
+ VOICE_ASR_BODY_TIMEOUT_SECONDS = 60
++# POST /api/memories（App 建的记忆，S5）。8 KiB 请求体上限与
++# /api/memories/<id>/(correct|delete) 完全一致（同一个 memory_post）。
++MEMORY_CREATE_BODY_LIMIT = 8192
++# 接口自己的界：1..4000 字符，出了这个范围就是 400 memory_create_rejected。
++MEMORY_CREATE_MAX_CHARS = 4000
++# product_memory.bounded() 的硬上限（改不了，也不该在这层放宽）：超过它的内容
++# 会在这里就如实拒掉，绝不先收下再悄悄截断。
++MEMORY_FACT_MAX_CHARS = 1000
++# fact 的 source_session 只允许这两个已知来源：App 新写的、一次性迁移的。
++# 客户端就算传 session 也只能在这两个里选（不许自造来源标注）。
++MEMORY_CREATE_SESSIONS = ("app-memory", "app-memory-migrated")
+ STATIC = {
+     "/": ("index.html", "text/html; charset=utf-8"),
+     "/index.html": ("index.html", "text/html; charset=utf-8"),
+@@ -1069,7 +1080,9 @@
+         ):
+             self.task_post()
+             return
+-        if re.fullmatch(r"/api/memories/[0-9a-f]{32}/(correct|delete)", self.path):
++        if self.path == "/api/memories" or re.fullmatch(
++            r"/api/memories/[0-9a-f]{32}/(correct|delete)", self.path
++        ):
+             self.memory_post()
+             return
+         if self.path not in {"/api/chat", "/api/timeline/chat", SELFTEST_PATH}:
+@@ -1651,6 +1664,13 @@
+                 self.dev.condition.notify_all()
+ 
+     def memory_post(self) -> None:
++        """`POST /api/memories`（新建一条 fact）与 `/api/memories/<id>/(correct|delete)`。
++
++        新建是 S5 补上的缺口：在这之前 fact 只能由对话提炼产生，App 里写的记忆
++        进不了 JARVIS 的记忆库，对话时也召回不到。三条路共用同一套 body 校验与
++        同一把 `launcher-session.lock` 保护（对话忙时 409，不然写进去的事实会
++        被一个还拿着旧上下文的回合覆盖掉）。
++        """
+         if self.headers.get_all("Content-Type") != ["application/json"]:
+             self.send(415, {"error": "json_required"})
+             return
+@@ -1664,18 +1684,36 @@
+             self.send(400, {"error": "invalid_length"})
+             return
+         length = int(lengths[0])
+-        if not 1 <= length <= 8192:
++        if not 1 <= length <= MEMORY_CREATE_BODY_LIMIT:
+             self.send(413, {"error": "body_too_large"})
+             return
+         lock_fd: int | None = None
++        creating = False
+         try:
+             raw: object = json.loads(self.rfile.read(length))
+             if not isinstance(raw, dict):
+                 raise ValueError("Object required")
+             payload = cast(dict[str, Any], raw)
+-            identity, action = self.path.split("/")[3:5]
+-            if set(payload) != ({"content"} if action == "correct" else set()):
+-                raise ValueError("Invalid memory edit")
++            parts = self.path.split("/")
++            creating = len(parts) == 3                    # /api/memories
++            content, source, session = "", "", MEMORY_CREATE_SESSIONS[0]
++            identity, action = "", ""
++            if creating:
++                if set(payload) - {"content", "source", "session"}:
++                    raise ValueError("Invalid memory create")
++                if not isinstance(payload.get("content"), str):
++                    raise ValueError("Invalid content")
++                content = cast(str, payload["content"])
++                source = payload.get("source", "")
++                session = payload.get("session", MEMORY_CREATE_SESSIONS[0])
++                if not isinstance(source, str) or len(source) > 200:
++                    raise ValueError("Invalid source")
++                if session not in MEMORY_CREATE_SESSIONS:
++                    raise ValueError("Invalid session")
++            else:
++                identity, action = parts[3:5]
++                if set(payload) != ({"content"} if action == "correct" else set()):
++                    raise ValueError("Invalid memory edit")
+             # Refuse edits while any model process holds old context; once the
+             # lock is ours there are no stale in-flight replies or extraction.
+             lock_fd = os.open(
+@@ -1691,7 +1729,9 @@
+                     {"error": "conversation_busy", "detail": "请等待当前对话完成后再修改记忆。"},
+                 )
+                 return
+-            if action == "correct":
++            if creating:
++                self.memory_create(content, source, session)
++            elif action == "correct":
+                 if not isinstance(payload["content"], str):
+                     raise ValueError("Invalid content")
+                 row = self.dev.memories.correct(identity, payload["content"])
+@@ -1702,11 +1742,102 @@
+         except KeyError:
+             self.send(404, {"error": "memory_not_found"})
+         except (ValueError, TypeError, OSError, TimeoutError, memory.sqlite3.Error):
+-            self.send(400, {"error": "memory_edit_rejected"})
++            self.send(
++                400,
++                {"error": "memory_create_rejected" if creating else "memory_edit_rejected"},
++            )
+         finally:
+             if lock_fd is not None:
+                 os.close(lock_fd)
+ 
++    def memory_create(self, content: str, source: str, session: str) -> None:
++        """写一条 fact 并如实回报 add() 的三种结果（调用方已持有对话锁）。
++
++        新建 201 `{"memory": row, "created": true}`；重复内容 200
++        `{"memory": row, "created": false}`（不新增行）；墓碑命中 200
++        `{"created": false, "tombstoned": true}` —— 三种都不伪造、不 500。
++        """
++        content = content.strip()
++        if not 1 <= len(content) <= MEMORY_CREATE_MAX_CHARS:
++            self.send(
++                400,
++                {
++                    "error": "memory_create_rejected",
++                    "detail": f"记忆内容需要 1-{MEMORY_CREATE_MAX_CHARS} 个字符。",
++                },
++            )
++            return
++        if len(content) > MEMORY_FACT_MAX_CHARS:
++            self.send(
++                400,
++                {
++                    "error": "memory_create_rejected",
++                    "detail": (
++                        f"引擎单条事实最多 {MEMORY_FACT_MAX_CHARS} 个字符，"
++                        "请把这条记忆拆成几条。"
++                    ),
++                },
++            )
++            return
++        # add() 对重复内容返回已存在的行，只能靠写入前的查对区分「新建」。
++        with self.dev.memories.connection() as db:
++            existing = db.execute(
++                "SELECT id FROM facts WHERE normalized=? AND status='active'",
++                (memory.normalized(content),),
++            ).fetchone()
++        row = self.dev.memories.add(content, session, source)
++        if not row:
++            # 墓碑：之前删过同样内容，add() 按既有语义返回 {}，这里如实回，不重建。
++            self.send(
++                200,
++                {
++                    "created": False,
++                    "tombstoned": True,
++                    "detail": "这条记忆之前被删除过（墓碑），引擎不会重新建立它。",
++                },
++            )
++            return
++        if existing is not None and str(existing[0]) == str(row["id"]):
++            self.send(200, {"memory": row, "created": False})
++            return
++        self.send(201, {"memory": row, "created": True, "indexed": self.memory_index_fact(row)})
++
++    def memory_index_fact(self, row: dict[str, Any]) -> bool:
++        """把新建的 fact 投影进记忆总线与索引，让它在下一轮对话里能被召回。
++
++        走的就是对话提炼事实那条现成链路（`memory_bus.remember` →
++        `MemoryIndex.sync` → `apply_product_facts`，见 chat_entry.py 的提炼分支），
++        不自己起线程，也不另造一套索引。投影失败不推翻已经落库的 fact，只是回
++        `indexed: false` 如实告知 —— 那条 fact 仍然在 memory.db 里。
++        """
++        try:
++            import memory_bus
++            import memory_index
++
++            root = self.dev.root
++            reference = f"app-memory:fact:{row['id']}"
++            entry = memory_bus.remember_simple(
++                "fact",
++                row["content"],
++                scope="global",
++                source="app-memory",
++                source_kind="chat",
++                source_ref=reference,
++                evidence=(reference,),
++                importance=0.6,
++                confidence=0.9,
++                idem_key=f"app-memory:{row['id']}",
++                root=root,
++                deadline_ms=2000,
++            )
++            if entry is None:
++                return False
++            memory_index.MemoryIndex(root).sync()
++            memory_index.apply_product_facts(root)
++            return True
++        except Exception:  # noqa: BLE001 - 投影失败不改写已经落库的 fact 结果
++            return False
++
+     def task_post(self) -> None:
+         if self.headers.get_all("Content-Type") != ["application/json"]:
+             self.send(415, {"error": "json_required"})

@@ -1,0 +1,7 @@
+[Unit]
+Description=每 5 分钟检查自研任务收尾
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=5min
+[Install]
+WantedBy=timers.target

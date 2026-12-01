@@ -1,0 +1,44 @@
+[Unit]
+Description=JARVIS Watch 设备令牌网关（默认127.0.0.1:8768，可显式绑定内网地址，只转发白名单）
+After=network.target jarvis-web.service
+Wants=jarvis-web.service
+
+[Service]
+Type=simple
+User=jarvis
+Group=jarvis
+WorkingDirectory=/opt/jarvis
+# rwg1 high #3: the token ledger lives under the StateDirectory so atomic
+# writes (temp file + rename + lock file) have somewhere to land; previously it
+# pointed at a single file under /etc/jarvis which ProtectSystem=strict read-only
+# made pairing and revocation fail on first use.
+Environment=JARVIS_WATCH_DEVICES_FILE=/var/lib/jarvis-watch/watch-devices.json
+Environment=JARVIS_WATCH_STATE_DIR=/var/lib/jarvis-watch
+Environment=JARVIS_WATCH_UPSTREAM=127.0.0.1:8767
+Environment=JARVIS_WATCH_BIND=127.0.0.1:8768
+# rwg2 medium #5: the pair-code socket lives in RuntimeDirectory; the uid below
+# is the nginx worker on this server (verified 994), no implicit root default.
+Environment=JARVIS_WATCH_INTERNAL_SOCK=/run/jarvis-watch/gateway.sock
+Environment=JARVIS_WATCH_INTERNAL_UID=994
+# rwg2 #0: run under JARVIS' own 3.12 venv (server /usr/bin/python3 is 3.6).
+ExecStart=/opt/jarvis/.venv/bin/python3 -I /opt/jarvis/packaging/watch_gateway.py serve
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+# Only the state directory is writable. /etc/jarvis stays read-only: it holds
+# other services' secrets.
+StateDirectory=jarvis-watch
+RuntimeDirectory=jarvis-watch
+RuntimeDirectoryMode=0711
+ReadWritePaths=/var/lib/jarvis-watch
+# Default bind remains 127.0.0.1. If JARVIS_WATCH_BIND is explicitly set to a
+# LAN/Tailscale address, this allow-list permits that private address without
+# permitting wildcard/public ingress. The application still rejects wildcard binds.
+IPAddressAllow=localhost 10.0.0.0/8 100.64.0.0/10 192.168.0.0/16 172.16.0.0/12
+IPAddressDeny=any
+
+[Install]
+WantedBy=multi-user.target

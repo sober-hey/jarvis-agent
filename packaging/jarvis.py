@@ -12,12 +12,15 @@ import subprocess
 import sys
 import time
 from collections.abc import Mapping, Sequence
+from datetime import UTC
 from pathlib import Path
 from typing import Any, NoReturn
 
 VERSION = "0.1.0-b01"
 COMMIT = "d97007c32d6340f7ba79ac1dfb5773cc00846448"
 PROJECT = Path(__file__).resolve().parents[1]
+# The product CLI and kernel share the top-level name; keep both import forms valid.
+__path__ = [str(PROJECT / "src" / "jarvis")]
 VENDOR_REL = Path("components/agent_engine/upstream")
 VENV_REL = Path("packaging/runtime/engine-venv")
 RESOURCES = (
@@ -705,7 +708,7 @@ def web_main(argv: Sequence[str]) -> int:
 
 def self_evaluate() -> dict[str, object]:
     """Evaluate public distribution policy; do not run check() or CLI actions."""
-    from datetime import datetime, timezone
+    from datetime import datetime
 
     resources = list(RESOURCES)
     child = child_environment(
@@ -743,7 +746,7 @@ def self_evaluate() -> dict[str, object]:
         "improvement_directions": [
             "Keep CLI dispatch and distribution checks separate from credential-bearing execution."
         ],
-        "last_evaluated_at": datetime.now(timezone.utc).isoformat(),
+        "last_evaluated_at": datetime.now(UTC).isoformat(),
         "resources": resources,
         "checks": checks,
         "ok": all(checks.values()),
@@ -762,10 +765,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         from task_api import main as task_main
 
         return task_main(supplied[1:])
+    if supplied and supplied[0] == "why":
+        from spine_cli import main as why_main
+
+        return why_main(supplied[1:])
+    if supplied and supplied[0] == "card":
+        from spine_cli import card_main
+
+        return card_main(supplied[1:])
     if supplied and supplied[0] in {"chat", "query-attempt"}:
         return chat_main(supplied[1:], query=supplied[0] == "query-attempt")
     if supplied and supplied[0] == "config":
         return config_main(supplied[1:])
+    if supplied and supplied[0] == "status":
+        from global_view import main as status_main
+
+        return status_main(supplied[1:])
     parser = argparse.ArgumentParser(
         prog="jarvis",
         description="JARVIS 独立发行入口；显式 web/chat/config/task/files/query-attempt 子命令可用",

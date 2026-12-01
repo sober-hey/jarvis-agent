@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 
 import capabilities
+from evidence_support import private_scratch_base
 from inner_loop import MindStore, Record
 from inner_runtime import InnerLoop
 from test_inner_loop import answer
@@ -15,8 +16,8 @@ from test_inner_loop import answer
 
 class QuestionVOITests(unittest.TestCase):
     def setUp(self) -> None:
-        # Nest the store under an owned private parent, not shared /private/tmp.
-        self.tmp = tempfile.TemporaryDirectory(prefix="jarvis-fix-tests-voi-", dir="/private/tmp")
+        # Nest the store under an owned private parent (mkdtemp, 0700).
+        self.tmp = tempfile.TemporaryDirectory(prefix="jarvis-fix-tests-voi-", dir=private_scratch_base())
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name) / "data"
         self.root.mkdir(mode=0o700)
@@ -132,6 +133,7 @@ class QuestionVOITests(unittest.TestCase):
 
     def test_question_metadata_reuses_existing_semantic_belief_identity(self) -> None:
         from datetime import UTC, datetime
+
 
         self.store.append_belief(
             belief_id="existing-record",

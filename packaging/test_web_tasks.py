@@ -37,7 +37,11 @@ class WebTaskTests(unittest.TestCase):
             key.write_text("FAKE-task-key")
             key.chmod(0o600)
             server = web_server.create_server(
-                config_file=cfg, key_file=key, data_dir=folder / "data", test_local_port=57431
+                config_file=cfg,
+                key_file=key,
+                data_dir=folder / "data",
+                port=0,
+                test_local_port=57431,
             )
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()

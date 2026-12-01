@@ -1,7 +1,9 @@
 """入口隔离测试；所有夹具和 venv 均在本轮证据目录内创建。"""
 
 import importlib.util
+import os
 import pathlib
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -11,6 +13,36 @@ from evidence_support import evidence_directory
 
 HERE = pathlib.Path(__file__).resolve().parent
 RUNS = evidence_directory("launcher")
+
+
+def real_python_314() -> pathlib.Path | None:
+    """Locate a real, non-Hermes Python 3.14 interpreter for the isolation fixture.
+
+    Previously this hardcoded a macOS uv path. Discovery order: explicit
+    JARVIS_TEST_PYTHON314, this host's /opt/python builds, `python3.14` on
+    PATH, then the macOS uv layout. Returns None when the host has no such
+    interpreter (the caller skips with an explicit reason).
+
+    /opt/python comes before PATH because a PATH entry may itself live under
+    the Hermes tool tree (~/.hermes/tools/...); the product's isolation check
+    rejects any interpreter whose base_prefix sits in the product's own roots,
+    so such a pick would fail for the wrong reason.
+    """
+    candidates: list[pathlib.Path] = []
+    override = os.environ.get("JARVIS_TEST_PYTHON314")
+    if override:
+        candidates.append(pathlib.Path(override))
+    candidates.extend(sorted(pathlib.Path("/opt/python").glob("cpython-3.14*/bin/python3.14")))
+    found = shutil.which("python3.14")
+    if found:
+        candidates.append(pathlib.Path(found))
+    candidates.extend(
+        sorted(pathlib.Path.home().glob(".local/share/uv/python/cpython-3.14*/bin/python3.14"))
+    )
+    for candidate in candidates:
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate
+    return None
 
 
 class LauncherTests(unittest.TestCase):
@@ -105,12 +137,12 @@ class LauncherTests(unittest.TestCase):
 
     def test_success_check_with_real_isolated_314_venv(self):
         self.fixture_vendor()
-        python = pathlib.Path(
-            "/Users/sober/.local/share/uv/python/cpython-3.14.7-macos-aarch64-none/bin/python3.14"
-        )
-        self.assertTrue(
-            python.exists(), "该本机证据测试需要现有、非 Hermes 的 Python 3.14；不联网安装"
-        )
+        python = real_python_314()
+        if python is None:
+            self.skipTest(
+                "host has no local, non-Hermes Python 3.14 interpreter "
+                "(set JARVIS_TEST_PYTHON314); this evidence test never installs from the network"
+            )
         venv = self.root / self.launcher.VENV_REL
         result = subprocess.run(
             [str(python), "-I", "-B", "-m", "venv", "--without-pip", "--copies", str(venv)],
@@ -145,9 +177,12 @@ class LauncherTests(unittest.TestCase):
         import json
 
         self.fixture_vendor()
-        python = pathlib.Path(
-            "/Users/sober/.local/share/uv/python/cpython-3.14.7-macos-aarch64-none/bin/python3.14"
-        )
+        python = real_python_314()
+        if python is None:
+            self.skipTest(
+                "host has no local, non-Hermes Python 3.14 interpreter "
+                "(set JARVIS_TEST_PYTHON314); this evidence test never installs from the network"
+            )
         venv = self.root / self.launcher.VENV_REL
         built = subprocess.run(
             [str(python), "-I", "-B", "-m", "venv", "--without-pip", "--copies", str(venv)],

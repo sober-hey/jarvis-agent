@@ -1,9 +1,26 @@
 """Non-diagnostic health scheduling; tick never reads a database or runs analytics.
 
 One daemon-owned instance, one background worker at most. Call close on shutdown.
-Critical means enqueue urgency=high immediately after the 30-minute poll; actual
-channel dispatch remains Outreach's responsibility (this is not emergency care).
 All source health/mind queries are read-only. dry_run returns counts/keys only.
+
+Words for Sir are never written here (README constraint 2, audit TASK-004).
+Alerts and the daily morning report become structured Outreach *intents*
+(metric, rule, value, threshold, severity, time, evidence id); the model
+renders them at dispatch time via ``Wiring.render_outreach``, reusing
+Outreach's existing intent interface (``enqueue_intent``/its read-back of
+``intents``/``deliveries``) rather than inventing a new one. A non-urgent
+morning report whose author is unavailable stays queued in Outreach
+(``needs_author`` backoff) and is never sent as a template.
+
+Safety exception (README constraint 2's "system-level prompt", audit
+TASK-004): a *critical* alert still without a model-authored delivery
+``CRITICAL_AUTHOR_DEADLINE`` after detection gets a minimal, fixed-shape
+system notice -- metric/value/threshold/time only, no persona, greeting,
+advice or diagnosis (see ``_system_notice``). This is not emergency care; it
+exists so a critical reading is never silently held hostage by a model
+outage. The model-authored intent stays queued and still arrives once an
+author is available. Non-urgent reports have no such exception: while no
+author is available they simply wait.
 
 State is a private, fsync+replace journal, serialized with a per-root file lock.
 Stable origins recover graph/report writes after restart. A real Outreach queue
@@ -34,15 +51,27 @@ import product_home
 
 CST = ZoneInfo("Asia/Shanghai")
 METRICS = ("heart_rate", "sleep", "steps", "spo2", "temperature")
-LABELS = {
-    "heart_rate": "心率",
-    "sleep": "睡眠",
-    "steps": "活动",
-    "spo2": "血氧",
-    "temperature": "温度",
-}
 PERIOD = timedelta(minutes=30)
 DEDUPE = timedelta(hours=24)
+# Safety exception window (README constraint 2, audit TASK-004): a critical
+# alert without a model-authored delivery this long after detection gets a
+# system notice. Short enough that Sir is not kept waiting past the next
+# couple of scheduler polls when the model is genuinely unavailable.
+CRITICAL_AUTHOR_DEADLINE = timedelta(minutes=2)
+# While a critical alert awaits its author, re-check on this cadence instead
+# of waiting a full PERIOD -- cheap read-only polls of the outreach queue.
+CRITICAL_POLL = timedelta(seconds=15)
+# Mind entry category holding the facts an outreach intent cites as evidence.
+SOURCE_CATEGORY = "health_outreach_source"
+# Stable, non-diagnostic guidance codes for the daily report's model author;
+# replaces the former template prose. The model turns these into words.
+REPORT_GUIDANCE = (
+    "non_diagnostic",
+    "missing_data_is_not_healthy",
+    "computer_activity_is_not_sleep_or_attention",
+    "hrv_link_is_temporal_candidate_not_cause",
+    "recheck_abnormal_and_seek_care_if_unwell_or_persistent",
+)
 Record = dict[str, Any]
 
 
@@ -215,9 +244,17 @@ class HealthScheduler:
             if os.path.exists(name):
                 os.unlink(name)
 
-    def _enqueue(self, text: str, key: str, urgency: str, now: datetime) -> str:
-        # Outreach's own six-hour rolling dedupe is shorter than this scheduler's
-        # 24h journal. Exact intent read-back closes an enqueue/save crash window.
+    def _enqueue(self, text: str, key: str, reason: str, channel: str, now: datetime) -> str:
+        """Hand already-authored text to Outreach's immediate (non-intent) path.
+
+        Never called with a template string (README constraint 2): ``text``
+        is either the model's own words -- rendered by Outreach's intent
+        pipeline and forwarded here so a critical alert still reaches
+        Sir's urgent channel -- or the fixed-shape safety-exception notice
+        from ``_system_notice``. Outreach's own six-hour rolling dedupe is
+        shorter than this scheduler's 24h journal; exact intent read-back
+        closes an enqueue/save crash window.
+        """
         path = getattr(self.outreach, "db_path", None)
         if path is not None and Path(path).is_file():
             with closing(
@@ -230,17 +267,122 @@ class HealthScheduler:
                     return str(row[0])
         return self.outreach.enqueue(
             text,
-            reason="健康哨兵" if urgency == "high" else "每日健康晨报",
-            urgency=urgency,
-            channel="auto",
+            reason=reason,
+            urgency="high",
+            channel=channel,
             dedupe_key=key,
             studying=False,
             now=now,
         )
 
+    def _intent_outcome(self, intent_id: str) -> tuple[str | None, str | None]:
+        """(intent status, model-authored delivery text), read back from Outreach.
+
+        Read-only: this scheduler has no model access of its own, so it
+        cannot render words itself (README constraint 2). The actual
+        rendering happens elsewhere, in ``Wiring.dispatch`` via
+        ``Outreach.dispatch_intents(render=self.render_outreach)``; this just
+        polls the durable outcome Outreach already committed.
+        """
+        path = getattr(self.outreach, "db_path", None)
+        if path is None or not Path(path).is_file():
+            return None, None
+        with closing(
+            sqlite3.connect(Path(path).absolute().as_uri() + "?mode=ro", uri=True)
+        ) as conn:
+            row = conn.execute(
+                "SELECT i.status,d.text FROM intents i "
+                "LEFT JOIN deliveries d ON d.key=i.delivery_key WHERE i.id=?",
+                (intent_id,),
+            ).fetchone()
+        if row is None:
+            return None, None
+        return (str(row[0]), str(row[1]) if row[1] is not None else None)
+
+    def _source_entry(self, intent_id: str, payload: Record, refs: list[str]) -> str:
+        """Idempotent mind entry holding the facts the model author may cite."""
+        path = Path(self.mind_store.path).absolute()
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=5)) as conn:
+            row = conn.execute(
+                "SELECT id FROM entries WHERE category=? "
+                "AND json_extract(payload,'$.intent_id')=? ORDER BY seq LIMIT 1",
+                (SOURCE_CATEGORY, intent_id),
+            ).fetchone()
+        if row:
+            return str(row[0])
+        return str(
+            self.mind_store.append(
+                SOURCE_CATEGORY,
+                {**payload, "intent_id": intent_id},
+                source="health_scheduler",
+                refs=refs,
+            )["id"]
+        )
+
     @staticmethod
-    def _letter(body: str) -> str:
-        return "Sir：\n\n" + body[:300] + "\n\nJARVIS"
+    def _alert_facts(alert: Record, data_date: str) -> Record:
+        """Structured, non-diagnostic facts for one rule hit; never prose."""
+        context = alert.get("context")
+        try:
+            details = json.loads(context) if isinstance(context, str) else context
+        except (ValueError, TypeError):
+            details = None
+        detail = cast(Record, details) if isinstance(details, dict) else {}
+        facts: Record = {
+            "kind": "health_alert",
+            "severity": alert.get("severity"),
+            "metric": alert.get("metric"),
+            "rule_id": detail.get("rule_id") or alert.get("message"),
+            "rules_version": detail.get("rules_version"),
+            "value": alert.get("value") if _numeric(alert.get("value")) else None,
+            "threshold": alert.get("threshold") if _numeric(alert.get("threshold")) else None,
+            "data_date": data_date,
+            "evaluated_at": alert.get("created_at"),
+            "guidance": [g for g in detail.get("guidance", []) if isinstance(g, str)],
+            "non_diagnostic": True,
+        }
+        if isinstance(detail.get("end_date"), str):
+            facts["end_date"] = detail["end_date"]
+        return facts
+
+    @staticmethod
+    def _critical_intent(key: str, facts: Record, evidence_id: str) -> Record:
+        return {
+            "id": key,
+            "reason": f"health_alert:{facts['severity']}:{facts['metric']}:{facts['rule_id']}",
+            "urgency": "high",
+            "needs_response": False,
+            "evidence": [evidence_id],
+            "kind": "health_alert",
+            "health_alert": facts,
+            "non_diagnostic": True,
+        }
+
+    @staticmethod
+    def _system_notice(facts: Record, now: datetime) -> str:
+        """SAFETY EXCEPTION to README constraint 2's "no hardcoded wording".
+
+        Used only for a critical alert that still has no model-authored
+        delivery ``CRITICAL_AUTHOR_DEADLINE`` after detection. This is a
+        fixed-shape *system-level status line*, not JARVIS speaking: machine
+        keys and the measured facts only (metric, rule, value, threshold,
+        data date, check time) -- no persona, greeting, advice or diagnosis.
+        A critical reading must not be silently held hostage by a model
+        outage; a terse machine notice is the honest minimum. The
+        model-authored intent stays queued and still arrives once an author
+        is available.
+        """
+
+        def number(value: Any) -> str:
+            return f"{value:g}" if _numeric(value) else "unknown"
+
+        return (
+            "[JARVIS SYSTEM ALERT] "
+            f"metric={facts.get('metric')} rule={facts.get('rule_id')} "
+            f"value={number(facts.get('value'))} threshold={number(facts.get('threshold'))} "
+            f"date={facts.get('data_date')} checked={now.strftime('%Y-%m-%dT%H:%M%z')} "
+            "non_diagnostic"
+        )
 
     def _alerts(self, summary: Record) -> list[Record]:
         return [_record(item) for item in self.rules.evaluate(summary)]
@@ -266,24 +408,87 @@ class HealthScheduler:
             raise first_error
 
     def _send_pending_critical(self, now: datetime, state: Record) -> int:
-        sent_count = 0
+        """Advance each pending critical alert: intent -> model text or notice.
+
+        Returns how many alerts reached a terminal handoff (model-authored
+        delivery or safety-exception notice) this round. A pending alert
+        that is still waiting on its author is left for a later poll
+        (``CRITICAL_POLL``/``_run``'s due-time scheduling), not retried here.
+        """
+        handed_off = 0
         first_error = None
         for fingerprint, record in list(state["critical"].items()):
-            if not record.get("pending_key"):
+            key = record.get("pending_key")
+            facts = record.get("alert")
+            if not key or not isinstance(facts, dict):
                 continue
+            facts = cast(Record, facts)
+            intent_error: Exception | None = None
             try:
-                message_id = self._enqueue(record["text"], record["pending_key"], "high", now)
-                state["critical"][fingerprint] = {
-                    "sent_at": now.isoformat(),
-                    "message_id": message_id,
-                }
-                self._save(state)
-                sent_count += 1
+                if not record.get("intent_enqueued_at"):
+                    evidence = self._source_entry(key, facts, [])
+                    self.outreach.enqueue_intent(
+                        self._critical_intent(key, facts, evidence), now=now
+                    )
+                    record["intent_enqueued_at"] = now.isoformat()
+                    self._save(state)
             except Exception as error:
-                first_error = first_error or error
+                intent_error = error
+            try:
+                status, text = (
+                    self._intent_outcome(key) if record.get("intent_enqueued_at") else (None, None)
+                )
+                detected = _time(record.get("created_at")) or now
+                outcome: Record | None = None
+                if status in ("committed", "sent") and text:
+                    # Model-authored words exist: forward them to the urgent
+                    # channel too (critical must still reach Sir promptly).
+                    message_id = self._enqueue(
+                        text, key + ":deliver", "health_alert_model_authored", "auto", now
+                    )
+                    outcome = {"authored_by": "model", "message_id": message_id}
+                elif now >= detected + CRITICAL_AUTHOR_DEADLINE or now < detected:
+                    message_id = self._enqueue(
+                        self._system_notice(facts, now),
+                        key + ":system-notice",
+                        "health_alert_system_notice",
+                        "auto",
+                        now,
+                    )
+                    # The notice is the handoff for this alert: retire the still
+                    # unauthored intent so the same event is not delivered a second
+                    # time, in model words, once the model recovers.
+                    withdraw = getattr(self.outreach, "withdraw_intent", None)
+                    withdrawn = bool(
+                        withdraw(key, now=now, reason="health_system_notice_sent")
+                        if callable(withdraw) and record.get("intent_enqueued_at")
+                        else False
+                    )
+                    outcome = {
+                        "authored_by": "system_notice",
+                        "message_id": message_id,
+                        "intent_status": status,
+                        "intent_withdrawn": withdrawn,
+                    }
+                if outcome is not None:
+                    state["critical"][fingerprint] = {
+                        "sent_at": now.isoformat(),
+                        "intent_id": key,
+                        **outcome,
+                    }
+                    self._save(state)
+                    handed_off += 1
+                elif intent_error is not None:
+                    first_error = first_error or intent_error
+            except Exception as error:
+                first_error = first_error or intent_error or error
         if first_error is not None:
             raise first_error
-        return sent_count
+        return handed_off
+
+    @staticmethod
+    def _critical_pending(state: Record) -> bool:
+        return any(r.get("pending_key") for r in state.get("critical", {}).values())
 
     def _sentinel(self, now: datetime, state: Record) -> Record:
         count = critical = 0
@@ -305,7 +510,8 @@ class HealthScheduler:
                 if not record.get("pending_key"):
                     state["critical"][fingerprint] = {
                         "pending_key": f"health-critical:{fingerprint}:{now.isoformat()}",
-                        "text": self._letter(str(alert["message"])),
+                        "created_at": now.isoformat(),
+                        "alert": self._alert_facts(alert, target.isoformat()),
                     }
         # Persist both routes before touching either dependency. A graph outage
         # must not suppress critical handoff; an outreach outage must not lose KG.
@@ -504,50 +710,27 @@ class HealthScheduler:
         return result
 
     def _build_report(self, target: date) -> tuple[Record, list[Record]]:
+        """Structured morning-report facts; no sentence is composed here.
+
+        README constraint 2 / audit TASK-004: ``_morning`` turns this into an
+        outreach intent and the model authors the actual words at dispatch.
+        """
         summary = self.analyzer.daily_summary(target.isoformat())
         alerts = self._alerts(summary)
         context = self._context(target)
         measurements = self._measurements(target)
         metrics = self._metric_status(summary, alerts)
-        status_labels = {"flagged": "需留意", "observed": "已记录", "missing": "缺测"}
-        overview = (
-            "；".join(LABELS[k] + status_labels[metrics[k]["status"]] for k in METRICS) + "。"
-        )
-        # The existing report builder supplies advice; add five-class coverage and
-        # observational context, never equating missing data with healthy values.
-        advice = self.alert_manager.generate_health_report(summary, alerts)
-        advice = str(advice).removeprefix("Sir，").removeprefix("Sir，你当前的健康概况：")
-        if all(m["status"] == "missing" for m in metrics.values()):
-            advice = "数据不足，暂不判断健康状态；请检查设备佩戴与同步，再复核趋势。"
-        last = _time(context["last_computer_activity_at"])
-        night = (
-            "前夜电脑活动最后见于" + last.strftime("%H:%M") + "，不等于入睡时间。"
-            if last
-            else "前夜电脑活动缺测，无法推断作息。"
-        )
-        browser = (
-            "有夜间浏览记录，内容未复述，不据此推断阅读或注意力。"
-            if context["browser_visit_count"]
-            else "浏览上下文缺测。"
-        )
-        hrv = (
-            "HRV缺测，不作关联判断。"
-            if measurements["hrv"]["status"] == "missing"
-            else "HRV关联仅作时序候选，不能认定因果。"
-        )
-        # Reserve the recommendation at the end even when upstream advice is long.
-        recommendation = "今天优先规律休息，异常先复测；若不适或持续异常请及时就医。"
-        prefix = overview + night + browser + hrv
-        body = prefix + advice[: max(0, 300 - len(prefix) - len(recommendation))] + recommendation
+        report_facts = self.alert_manager.report_facts(summary, alerts)
         return (
             {
                 "date": target.isoformat(),
                 "timezone": "Asia/Shanghai",
-                "body": body,
-                "text": self._letter(body),
                 "metrics": metrics,
                 "context": context,
                 "measurements": measurements,
+                "alerts": [self._alert_facts(alert, target.isoformat()) for alert in alerts],
+                "report_facts": report_facts,
+                "guidance": list(REPORT_GUIDANCE),
                 "non_diagnostic": True,
             },
             alerts,
@@ -567,13 +750,15 @@ class HealthScheduler:
         target = report["date"]
         # Use manager projection for the report just as for alerts. Its graph is
         # also the sole graph handle used for the explicitly noncausal candidates.
+        # "message" is a stable machine identifier, never a sentence (the report
+        # itself carries no prose any more; the model renders words at dispatch).
         self.alert_manager.process_alerts(
             [
                 {
                     "id": f"health-daily-report:{target}",
                     "severity": "info",
                     "metric": "health_daily_report",
-                    "message": report["body"],
+                    "message": f"health_daily_report:{target}",
                     "source": "health_scheduler",
                     "created_at": now.isoformat(),
                     "evidence_ids": [entry_id],
@@ -650,7 +835,29 @@ class HealthScheduler:
                 refs=report["context"]["evidence_ids"],
             )["id"]
         self._report_graph(report, entry_id, now)
-        self._enqueue(report["text"], f"health-daily-report:{target}", "normal", now)
+        # Intent only (README constraint 2 / audit TASK-004): the model
+        # authors the words at dispatch. No safety exception for a
+        # non-urgent report -- while no author is available it simply stays
+        # queued (Outreach's needs_author backoff); nothing is sent.
+        self.outreach.enqueue_intent(
+            {
+                "id": f"health-daily-report:{target}",
+                "reason": f"health_daily_report:{target}",
+                "urgency": "normal",
+                "needs_response": False,
+                "evidence": [entry_id],
+                "kind": "health_daily_report",
+                "report_date": target,
+                "metric_status": {
+                    name: cast(Record, value).get("status")
+                    for name, value in cast(Record, report.get("metrics", {})).items()
+                    if isinstance(value, dict)
+                },
+                "guidance": list(REPORT_GUIDANCE),
+                "non_diagnostic": True,
+            },
+            now=now,
+        )
         state["last_report_date"] = target
         self._save(state)
 
@@ -677,8 +884,14 @@ class HealthScheduler:
                 next_morning = now.replace(hour=8, minute=0, second=0, microsecond=0)
                 if now >= next_morning:
                     next_morning += timedelta(days=1)
+                due = min(last + PERIOD, next_morning)
+                if self._critical_pending(state):
+                    # A critical alert is waiting on its author or the
+                    # CRITICAL_AUTHOR_DEADLINE safety exception: poll sooner
+                    # than the regular 30-minute period.
+                    due = min(due, now + CRITICAL_POLL)
                 with self._guard:
-                    self._next_due = min(last + PERIOD, next_morning)
+                    self._next_due = due
                     self._last_counts = counts
                     self._last_error_type = None
         except Exception as error:
@@ -721,7 +934,7 @@ class HealthScheduler:
             "browser_visit_count": report["context"]["browser_visit_count"],
             "context_keys": sorted(report["context"]),
             "measurement_keys": sorted(report["measurements"]),
-            "report_body_char_count": len(report["body"]),
+            "report_alert_count": len(report["alerts"]),
             "candidate_edge_count": candidate_count,
         }
 
@@ -730,7 +943,7 @@ class HealthScheduler:
             return {
                 "module": "health_scheduler",
                 "domain": "health scheduling and noncausal context fusion",
-                "current_version": "1",
+                "current_version": "2",
                 "timezone": "Asia/Shanghai",
                 "worker_running": self._worker is not None and self._worker.is_alive(),
                 "closed": self._closed,
@@ -738,15 +951,18 @@ class HealthScheduler:
                 "last_counts": dict(self._last_counts),
                 "known_limitations": [
                     "Thirty-minute checks, not continuous/emergency monitoring.",
-                    "High handoff obeys Outreach quiet-time/channel policy.",
+                    "High intents still obey Outreach's proactive limits; a system",
+                    "notice (CRITICAL_AUTHOR_DEADLINE) covers a model outage, not quiet",
+                    "hours/rate limits -- those remain Outreach's call.",
                     "Foreground activity is not sleep or attention; causality is not inferred.",
                     "Upstream unknown browser records cannot be recovered from mind.db.",
                     "Browser content is not reproduced/classified; missing remains missing.",
                     "Custom outreach needs dedupe; manager mind appends can repeat on crashes.",
-                    "Report wording uses HealthAlertManager, not model personality rendering.",
+                    "All wording is model-authored via Outreach intents; a non-urgent",
+                    "report simply waits (needs_author) while no author is available.",
                 ],
                 "improvement_directions": [
-                    "Model-authored report rendering behind a bounded validated interface.",
                     "Validated longitudinal sleep/HRV association analysis.",
+                    "Surface the safety-exception system notice rate as its own metric.",
                 ],
             }

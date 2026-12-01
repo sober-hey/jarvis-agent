@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!-- Keeps JARVIS's Alipay session alive.
+         The browser is what holds the session, so this job starts it if it is
+         gone and re-authenticates in the background; a human is only involved
+         when the password path hits a slider or an SMS prompt, and then they get
+         a Bark card. StartInterval is deliberately 5 minutes: cheap enough to
+         leave on, quick enough that a dropped session is caught long before a
+         payment needs it. -->
+    <key>Label</key>
+    <string>com.sober.jarvis.alipay-session</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Volumes/扩展硬盘/软件开发/JARVIS/code/.venv/bin/python</string>
+        <string>/Volumes/扩展硬盘/软件开发/JARVIS/code/bin/jarvis-alipay-session.py</string>
+        <string>--watch</string>
+    </array>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>LANG</key>
+        <string>en_US.UTF-8</string>
+        <key>LC_ALL</key>
+        <string>en_US.UTF-8</string>
+        <key>PYTHONUTF8</key>
+        <string>1</string>
+        <key>HOME</key>
+        <string>/Volumes/扩展硬盘/软件开发/JARVIS/home</string>
+        <key>TMPDIR</key>
+        <string>/Volumes/扩展硬盘/软件开发/JARVIS/run/tmp</string>
+    </dict>
+
+    <key>StartInterval</key>
+    <integer>300</integer>
+
+    <key>RunAtLoad</key>
+    <true/>
+
+    <key>StandardOutPath</key>
+    <string>/Volumes/扩展硬盘/软件开发/JARVIS/logs/alipay-session.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Volumes/扩展硬盘/软件开发/JARVIS/logs/alipay-session.err</string>
+
+    <key>ProcessType</key>
+    <string>Background</string>
+
+    <key>LowPriorityIO</key>
+    <true/>
+</dict>
+</plist>

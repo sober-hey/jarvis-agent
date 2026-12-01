@@ -89,3 +89,81 @@ swiftc -O Sources/JarvisIntegration/UtteranceGate.swift Tests/UtteranceSimulatio
 - 没有可用的回声消除证据前，播放期间不收音（半双工）；要它停只能点菜单栏。
 - 声纹参考来自本机近讲录音；换房间、压低嗓子可能被判成他人，需要重新录参考。
 - 语音识别目前只有百炼可用，火山识别未开通（会返回 403 `requested resource not granted`）。
+
+## 七、边想边说（流式 TTS）
+
+**默认开启**，只对开了 PCM 流式播放（hello 里 `stream_pcm: true`）的客户端生效：模型说出第一句，就开始合成播放，不等整段答完。MP3 客户端按协议要等 `final` 才播，所以仍是整段一次播放，行为不变。
+
+### 工作原理
+
+1. 网关调大脑时请求「分片」；启动器在请求里带 `stream_fragments`（开关在启动器侧读，子进程不继承产品环境变量）。
+2. `chat_entry` 用 **同一次** 流式请求（`stream=True`）拿模型输出，每段文字写一行 `{"type":"fragment","text":...}`，最后一行仍是结果。中途断了就按"结果未知"处理，**绝不重发**。
+3. 启动器（热引擎与冷启动两条路）严格解析分片行，交给网关回调。
+4. 网关把分片喂进 `LiveReply`；凑出第一句后起 **一个** 播放任务，按顺序合成后续句子，整轮只有一个 `final`。答案定稿后只补播还没成句的尾巴。
+5. PCM 流中途失败：等整段答案，改发一个完整 MP3（与原有回退一致），不会重复播放已经出声的部分之外的内容。
+
+### 开关
+
+```bash
+JARVIS_STREAM_VOICE=off   # 回到等完整答案再播（写进语音网关 launchd plist 的 EnvironmentVariables）
+```
+
+### 与打断的关系
+
+开口打断照常有效：新一轮 generation 让旧回调直接丢弃分片，播放任务被取消，不会串到下一轮。
+
+### 日志
+
+| 日志 | 含义 |
+|---|---|
+| `tts_first_chunk … ms=` | 首包耗时；边想边说时它早于 `turn_timing` |
+| `turn_timing … brain_ms=` | 大脑整段答完的耗时 |
+| `tts_timing … tts_mode=stream` | 一整轮只有一条（一个播放任务） |
+
+## 八、语种识别
+
+JARVIS 回复时要决定用英文 Piper 音色还是中文思思音色，取决于这句话是中文还是英文。
+这件事由 `voice/voice_langid.py` 里的 `ShadowLanguageDetector` 负责。
+
+### 原理
+
+目前的规则（`voice_piper.detect_language`）按 CJK 字符密度判断：中文字符 ≥ max(2, 总字母数的 15%) 就判中文，否则看拉丁字母有没有，有就判英文，两者都没有默认中文。这个规则速度快、无外部依赖，但对短句或中英混杂文本有局限。
+
+**fast-langdetect**（Facebook FastText lid.176 模型）是候选替代：对任意文本做 176 种语言识别，返回置信度分数。
+
+### 工作模式
+
+通过环境变量 `JARVIS_LANGID_MODE` 控制：
+
+| 模式 | 行为 |
+|---|---|
+| `off` | 只用现有规则，候选从不调用；和上线前完全一致 |
+| `shadow`（**默认**）| 规则决策，候选也运行但不影响声音；分歧记入 `learning.db` |
+| `on` | 候选置信度 ≥ 0.5 时用候选，否则回退规则 |
+
+`shadow` 模式下行为对外完全透明——用什么声音和之前完全一样，只是后台多了一份数据。
+
+### 安装候选库
+
+```bash
+scripts/install_langid.sh
+```
+
+没有哈希时脚本拒绝安装。先在联网机器生成哈希，填入 `voice/requirements-langid.txt`，再安装。
+
+### 评估与切换
+
+当 `learning.db` 里 `language_id` 任务积累到 200 条以上并有 outcome 标注之后，在 `packaging/learning_eval.py` 的 `TASK_KINDS` 加一行：
+
+```python
+"language_id": "setfit",
+```
+
+再运行 `evaluate(root, "language_id")` 就能比较候选和规则的准确率。评估结果为 `better` 时，才考虑把 `JARVIS_LANGID_MODE` 改为 `on`。
+
+### 日志
+
+| 日志 | 含义 |
+|---|---|
+| `fast_langdetect_unavailable error_type=…` | 候选库没装，自动回退规则，只打一次 |
+| `fast_langdetect_inference_error` | 单次推理异常，回退规则，只打一次 |

@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+"""Ask JARVIS one question through the local acceptance channel.
+
+The web server only accepts this call when it comes from loopback, carries no
+forwarding header and carries ``X-Jarvis-Selftest: 1`` (packaging/web_server.py).
+The turn is written to a fresh ``selftest-*`` session, which the timeline,
+the chat context and the daemon's "Sir said something" detector all ignore.
+
+Usage:
+    jarvis-selftest-chat "运转台的地址是什么"
+    jarvis-selftest-chat --port 8767 --timeout 180 "股票面板和考公的地址呢"
+
+Exit codes: 0 reply printed; 2 usage/connection error; 3 no synchronous reply
+(state started/unknown -- the server may still be working; do not resend).
+"""
+
+from __future__ import annotations
+
+import argparse
+import http.client
+import json
+import os
+import sys
+import time
+import uuid
+
+DEFAULT_PORT = 8767
+SELFTEST_PATH = "/api/selftest/chat"
+SELFTEST_HEADER = "X-Jarvis-Selftest"
+
+
+def build_payload(question: str) -> dict[str, str]:
+    """Only the two fields the endpoint accepts; the session is server-owned."""
+    return {"prompt": question, "attempt_id": str(uuid.uuid4())}
+
+
+def call(question: str, port: int, timeout: float) -> tuple[int, dict[str, object]]:
+    body = json.dumps(build_payload(question), ensure_ascii=False).encode("utf-8")
+    headers = {
+        "Content-Type": "application/json",
+        "Content-Length": str(len(body)),
+        "Host": f"127.0.0.1:{port}",
+        "Origin": f"http://127.0.0.1:{port}",
+        SELFTEST_HEADER: "1",
+    }
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    try:
+        connection.request("POST", SELFTEST_PATH, body=body, headers=headers)
+        response = connection.getresponse()
+        raw = response.read()
+        status = response.status
+    finally:
+        connection.close()
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        payload = {"error": "non_json_response", "bytes": len(raw)}
+    if not isinstance(payload, dict):
+        payload = {"error": "unexpected_response"}
+    return status, payload
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="jarvis-selftest-chat",
+        description="One local acceptance turn against the JARVIS web chat.",
+    )
+    parser.add_argument("question", help="问题原文")
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=int(os.environ.get("JARVIS_WEB_PORT", DEFAULT_PORT)),
+        help=f"本机 web_server 端口（默认 {DEFAULT_PORT}）",
+    )
+    parser.add_argument("--timeout", type=float, default=240.0, help="等回复的秒数（默认 240）")
+    parser.add_argument("--json", action="store_true", help="把完整响应 JSON 打到 stdout")
+    args = parser.parse_args(argv)
+
+    question = args.question.strip()
+    if not question:
+        print("问题不能为空。", file=sys.stderr)
+        return 2
+    started = time.monotonic()
+    try:
+        status, payload = call(question, args.port, args.timeout)
+    except (OSError, http.client.HTTPException) as exc:
+        print(f"连不上 127.0.0.1:{args.port}/api/selftest/chat：{exc}", file=sys.stderr)
+        return 2
+    elapsed = time.monotonic() - started
+
+    if args.json:
+        print(json.dumps({"status": status, "elapsed_seconds": round(elapsed, 2), **payload},
+                         ensure_ascii=False, indent=2))
+    elif status == 200 and str(payload.get("state", "")) == "completed":
+        result = payload.get("result")
+        text = result.get("text") if isinstance(result, dict) else None
+        print(str(text or ""))
+        session = result.get("session_id") if isinstance(result, dict) else None
+        print(f"[selftest] {elapsed:.1f}s  session={session}", file=sys.stderr)
+    else:
+        print(
+            f"[selftest] HTTP {status} state={payload.get('state') or payload.get('error')} "
+            f"({elapsed:.1f}s)",
+            file=sys.stderr,
+        )
+
+    if status == 200 and str(payload.get("state", "")) == "completed":
+        return 0
+    if status in (400, 403, 404, 415, 503):
+        return 2
+    # 202 / anything ambiguous: the turn may still be running server-side.
+    return 3
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

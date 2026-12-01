@@ -14,7 +14,7 @@ import re
 import stat
 import time
 from collections.abc import Callable, Iterable, Mapping
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from decimal import Decimal
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -138,7 +138,7 @@ class LibraryEvaluator:
                 "Supplement documentary review with separately authorized reproducible source/test evidence.",
                 "Provide orchestration that enforces the content-review gate and coordinates API budgets.",
             ],
-            "last_evaluated_at": datetime.now(timezone.utc).isoformat(),
+            "last_evaluated_at": datetime.now(UTC).isoformat(),
         }
 
     def __init__(

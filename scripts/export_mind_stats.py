@@ -109,7 +109,13 @@ def replay_response(connection: sqlite3.Connection, response: dict) -> dict:
     if allowed is None:
         allowed = inner_runtime.InnerLoop.outreach_refs(context)
     try:
-        inner_runtime.validate(response.get("text"), allowed, catalog, questions)
+        inner_runtime.validate(
+            response.get("text"),
+            allowed,
+            catalog,
+            questions,
+            non_evidence_refs=inner_runtime.InnerLoop.non_evidence_refs(context),
+        )
     except Exception as exc:
         return {
             "status": "rejected",

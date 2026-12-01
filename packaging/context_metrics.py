@@ -342,7 +342,7 @@ def classify_outcome(
     except (ValueError, TypeError, OverflowError, RecursionError):
         pass
     from curiosity import validate_matrix, validate_updates
-    from inner_runtime import parse_response_json, validate
+    from inner_runtime import InnerLoop, parse_response_json, validate
 
     try:
         raw = parse_response_json(text)
@@ -355,7 +355,10 @@ def classify_outcome(
             report.update(category="truncated_json", reason="unclosed_json")
         return report
     try:
-        parsed = validate(text, allowed, catalog, questions)
+        parsed = validate(
+            text, allowed, catalog, questions,
+            non_evidence_refs=InnerLoop.non_evidence_refs(context),
+        )
         validate_updates(parsed["belief_updates"])
     except (ValueError, TypeError, KeyError, OverflowError, RecursionError) as exc:
         reason = str(exc) if isinstance(exc, ValueError) else ""

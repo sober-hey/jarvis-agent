@@ -135,9 +135,14 @@ def _norm(text: str) -> str:
 
 
 def _private(path: Path) -> None:
-    if any(p.is_symlink() for p in (path, *path.parents)):
+    # 2026-11-16 自查修正：macOS TMPDIR=/var/folders/... 里 /var→/private/var 是系统符号链接，
+    # 原实现在规范化前就判"含符号链接"，把正常临时目录与运维别名全部误拒。
+    # 改为先 realpath 再校验，在规范化路径上建目录。
+    import os as _os
+    real = Path(_os.path.realpath(str(path)))
+    if any(p.is_symlink() for p in (real, *real.parents)):
         raise ValueError("Symlink data path denied")
-    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    real.mkdir(parents=True, exist_ok=True, mode=0o700)
 
 
 def _connect(path: Path, *, readonly: bool = False) -> sqlite3.Connection:

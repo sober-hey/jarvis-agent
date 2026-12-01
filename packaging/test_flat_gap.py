@@ -9,7 +9,6 @@ from typing import Any
 
 from inner_runtime import INSTRUCTIONS, parse_response_json, validate
 
-
 GAP = {
     "subject": "fixture",
     "attribute": "unknown",

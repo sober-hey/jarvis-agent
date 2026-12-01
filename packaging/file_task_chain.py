@@ -511,6 +511,22 @@ def create_semantic(
             return record
 
 
+def _proven_not_dispatched(exc: BaseException) -> bool:
+    """True only when the injected launcher proved the request never left this process.
+
+    Contract: chat_launcher.NotDispatched carries ``not_dispatched = True``. Anything
+    else -- including every transport or provider error -- stays an unknown outcome
+    that is never resent.
+    """
+    return getattr(exc, "not_dispatched", False) is True
+
+
+def _block_not_dispatched(work: int, record: Record) -> Record:
+    record.update(status="blocked", stage="model_not_dispatched", error="model_local_invalid")
+    save(work, record)
+    return record
+
+
 def resume_semantic(
     data_dir: Path,
     task_id: str,
@@ -572,7 +588,9 @@ def resume_semantic(
             if result is None:
                 try:
                     result = lookup(model["attempt_id"])
-                except Exception:
+                except Exception as exc:
+                    if _proven_not_dispatched(exc):
+                        return _block_not_dispatched(work, record)
                     result = None
             if result is None:
                 if record["status"] != "unknown":
@@ -589,7 +607,9 @@ def resume_semantic(
             save(work, record)
             try:
                 result = generate(prompt, model["attempt_id"])
-            except Exception:
+            except Exception as exc:
+                if _proven_not_dispatched(exc):
+                    return _block_not_dispatched(work, record)
                 record.update(
                     status="unknown",
                     stage="model_outcome_unknown",

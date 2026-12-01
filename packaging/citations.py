@@ -1,12 +1,12 @@
 """Persistent citation ledger for JARVIS."""
 
-from contextlib import closing
-from datetime import datetime, timezone
 import json
 import os
-from pathlib import Path
 import sqlite3
 import stat
+from contextlib import closing
+from datetime import UTC, datetime
+from pathlib import Path
 from uuid import uuid4
 
 
@@ -33,7 +33,7 @@ class CitationStore:
                 "Track source verification and freshness separately from recorded search snapshots.",
                 "Introduce an explicit retention and deduplication policy with evidence references.",
             ],
-            "last_evaluated_at": datetime.now(timezone.utc).isoformat(),
+            "last_evaluated_at": datetime.now(UTC).isoformat(),
         }
 
     def __init__(self, data_root: Path):
@@ -109,7 +109,7 @@ class CitationStore:
             raise TypeError("conversation_id must be a string or None")
         payload = json.dumps(results, ensure_ascii=False, allow_nan=False)
         citation_id = uuid4().hex
-        created_at = datetime.now(timezone.utc).isoformat()
+        created_at = datetime.now(UTC).isoformat()
         with closing(self._connect()) as db, db:
             db.execute(
                 "INSERT INTO citations (id, query, conversation_id, created_at, results_json) VALUES (?, ?, ?, ?, ?)",

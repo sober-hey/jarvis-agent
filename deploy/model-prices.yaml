@@ -1,0 +1,75 @@
+# JARVIS 模型价格表（人民币）
+#
+# 用途：packaging/cost_ledger.py 用它把 turn-trace 的 token 用量、出图/出视频回执
+# 折算成人民币，按“北京时间自然日 × 提供方 × 模型 × 用途”汇总，并作为日花费闸门的
+# 计价依据。单位约定：
+#   - tokens: 元 / 百万 token
+#   - images: 元 / 张
+#   - videos: 元 / 秒
+#
+# 取价来源（均为官方页面，查询日期 2026-10-29，北京时间）：
+#   - DeepSeek 模型 & 价格：https://api-docs.deepseek.com/zh-cn/quick_start/pricing
+#       deepseek-flash  输入(缓存未命中) 空闲 1 / 高峰 2 元/M；输出 空闲 4 / 高峰 8 元/M
+#       deepseek-v4-pro 输入(缓存未命中) 空闲 4.5 / 高峰 9 元/M；输出 空闲 13.5 / 高峰 27 元/M
+#     本表取“高峰”价，即偏保守的一侧；缓存命中价更低，未建模（按缓存未命中计）。
+#   - 阿里云百炼 模型调用价格：https://help.aliyun.com/zh/model-studio/model-pricing
+#       qwen-flash     输入 0.15 / 输出 1.5 元/M（北京站 0<Token≤128K 档，非思考/思考同价）
+#       （美国/国际站 0<Token≤256K 档为 0.367 / 2.936 元/M，本项目走北京站，按 0.15/1.5 计）
+#   - 阿里云百炼 万相文生图：https://help.aliyun.com/zh/model-studio/model-pricing
+#       wan2.6-t2i     0.20 元/张（单模型页 https://help.aliyun.com/zh/model-studio/wan2-6-t2i 同价）
+#   - 阿里云百炼 万相文生视频：https://help.aliyun.com/zh/model-studio/model-pricing
+#       wan2.6-t2v     720P 0.6 元/秒，1080P 1 元/秒（单模型页 https://help.aliyun.com/zh/model-studio/wan2-6-t2v 同价）
+#
+# 未列出的模型/提供方一律按 defaults 里的保守默认价计，并在账上标记 price_unknown=true，
+# 绝不当 0 计。新增模型请补到对应 section，并在此处补一行来源与查询日期。
+
+version: 1
+currency: CNY
+
+defaults:
+  # 保守默认价：宁可高估、不可漏计（未知模型 cost 会标 price_unknown）
+  token_input: 2.0          # 元 / 百万 token
+  token_output: 8.0         # 元 / 百万 token
+  image: 0.5                # 元 / 张
+  video_per_second: 1.0     # 元 / 秒
+  delegation_usd_cny: 7.2   # 旧版子代理 usage 若以 USD 记账，按此汇率折人民币
+
+tokens:
+  # provider/model 精确键优先，其次按裸 model 名匹配（见 PriceBook._candidates）
+  jarvis-deepseek/deepseek-flash:
+    input: 2.0
+    output: 8.0
+  deepseek-flash:
+    input: 2.0
+    output: 8.0
+  jarvis-deepseek/deepseek-v4-pro-0813:
+    input: 9.0
+    output: 27.0
+  deepseek-v4-pro-0813:
+    input: 9.0
+    output: 27.0
+  deepseek-v4-pro:
+    input: 9.0
+    output: 27.0
+  jarvis-dashscope/qwen-flash:
+    input: 0.15
+    output: 1.5
+  qwen-flash:
+    input: 0.15
+    output: 1.5
+
+images:
+  # 元 / 张
+  wan2.6-t2i: 0.2
+  wan2.6-image: 0.2
+
+videos:
+  # 元 / 秒；按输出分辨率取价，未知分辨率用 default
+  wan2.6-t2v:
+    "720P": 0.6
+    "1080P": 1.0
+    default: 0.6
+  wan2.6-i2v:
+    "720P": 0.6
+    "1080P": 1.0
+    default: 0.6

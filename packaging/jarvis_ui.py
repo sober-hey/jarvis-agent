@@ -19,7 +19,7 @@ import sys
 import threading
 import time
 from collections.abc import Mapping
-from typing import Optional
+from datetime import UTC
 
 COMMANDS = (
     "24thoughts",
@@ -58,7 +58,7 @@ MAX_HISTORY_HEIGHT = 300
 OFFLINE_MESSAGE = "JARVIS 尚未连接"
 
 
-def parse_input(text: str) -> Optional[dict[str, str]]:
+def parse_input(text: str) -> dict[str, str] | None:
     """Map exact slash commands to queries; all other messages stream."""
     text = text.strip()
     if not text:
@@ -79,7 +79,7 @@ def _pretty(value: object) -> str:
     return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, indent=2)
 
 
-def render_response(response: Mapping, query: Optional[str] = None) -> str:
+def render_response(response: Mapping, query: str | None = None) -> str:
     """Preserve structured query values instead of inventing a summary."""
     if response.get("error") is not None:
         return f"Error: {response['error']}"
@@ -759,7 +759,7 @@ def run_panel(client: SocketClient, *, hidden: bool = False, smoke_seconds: floa
     return 0
 
 
-def main(argv: Optional[list[str]] = None) -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--socket", default=DEFAULT_SOCKET)
     parser.add_argument("--timeout", type=float, default=600.0)
@@ -807,7 +807,7 @@ if __name__ == "__main__":
 
 def self_evaluate():
     """Evaluate public UI geometry and local-socket entry configuration."""
-    from datetime import datetime, timezone
+    from datetime import datetime
 
     valid = all(type(v) is int and v > 0 for v in (INPUT_HEIGHT, MAX_HISTORY_HEIGHT))
     return {
@@ -821,7 +821,7 @@ def self_evaluate():
         "improvement_directions": [
             "Expose native UI availability separately from headless request support."
         ],
-        "last_evaluated_at": datetime.now(timezone.utc).isoformat(),
+        "last_evaluated_at": datetime.now(UTC).isoformat(),
         "checks": {"positive_geometry": valid, "socket_configured": bool(DEFAULT_SOCKET)},
         "ok": valid and bool(DEFAULT_SOCKET),
     }

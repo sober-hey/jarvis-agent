@@ -1,9 +1,9 @@
 """FileOps checks confined to owned disposable files under $TMPDIR."""
 
 import os
-from pathlib import Path
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from file_ops import FileOps
@@ -141,10 +141,10 @@ class FileOpsTests(unittest.TestCase):
 
 class SelfEvaluationTests(unittest.TestCase):
     def test_module_hook_is_offline_and_describes_real_limits(self):
-        import builtins
         from contextlib import ExitStack
         from datetime import UTC, datetime, timedelta
         from unittest.mock import patch
+
         import file_ops as module
 
         hook = getattr(module, "self_evaluate", None)

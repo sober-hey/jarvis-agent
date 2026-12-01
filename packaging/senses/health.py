@@ -19,7 +19,7 @@ from .base import (
 
 def self_evaluate() -> dict[str, object]:
     """Describe health ingestion, not a health-data or diagnostic evaluation."""
-    from datetime import UTC
+    from datetime import UTC, datetime
 
     return {
         "module": "senses.health",

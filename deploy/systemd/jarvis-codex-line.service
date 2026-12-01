@@ -1,0 +1,39 @@
+[Unit]
+Description=JARVIS Codex 线路可用性探针（只看输出判定，不信官方恢复时刻）
+Documentation=file:///opt/jarvis/docs/reports/CODEX_LINE.md
+After=network-online.target
+Wants=network-online.target
+# CLI 或探针脚本没部署时不要空转报错：明确跳过，等部署完自然开始生效。
+ConditionPathExists=/opt/codex-cli/bin/codex
+ConditionPathExists=/opt/jarvis/scripts/codex_line_probe.py
+
+[Service]
+Type=oneshot
+User=jarvis
+Group=jarvis
+WorkingDirectory=/opt/jarvis
+# 探测是一次短 CLI 调用，不抢 CPU。
+Nice=15
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=JARVIS_DATA_ROOT=/var/lib/jarvis/loop-data
+# 登录态目录与代理都从环境走；代码本身不碰任何登录文件。
+Environment=JARVIS_CODEX_HOME=/var/lib/jarvis-codex
+Environment=JARVIS_CODEX_BIN=/opt/codex-cli/bin/codex
+Environment=JARVIS_CODEX_MODEL=gpt-6-astra
+Environment=HTTPS_PROXY=http://127.0.0.1:7890
+Environment=HTTP_PROXY=http://127.0.0.1:7890
+Environment=NO_PROXY=127.0.0.1,localhost
+Environment=PATH=/usr/local/bin:/opt/codex-cli/bin:/usr/bin:/bin
+ExecStart=/opt/jarvis/.venv/bin/python -B /opt/jarvis/scripts/codex_line_probe.py
+# 单次探测上限 150 秒 + 启动余量；卡住就失败，交给下一次。
+TimeoutStartSec=200
+# 只写状态文件、锁、每小时计数（都在 loop-data 下）与 Codex 自己的登录态目录；
+# ProtectSystem=strict 下不在 ReadWritePaths 里的路径一律只读。
+ProtectSystem=strict
+ReadWritePaths=/var/lib/jarvis/loop-data /var/lib/jarvis-codex
+PrivateTmp=true
+PrivateDevices=true
+ProtectHome=true
+CapabilityBoundingSet=
+NoNewPrivileges=true

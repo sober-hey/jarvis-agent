@@ -165,6 +165,8 @@ CATEGORY_MAP: dict[str, ProjectionRule] = {
     "question_state": ProjectionRule(
         "observation", "jarvis_self", ("question_id",), ("question_id", "state", "status", "reason")
     ),
+    # P3：记忆条目投影为 observation/memory（只取允许字段，summary 上限由 _summary 保证）
+    # P3：知识条目——已验证的结论才是“事实”
 }
 
 # Operational receipts/caches and full model transport bodies are not knowledge.
@@ -188,6 +190,40 @@ SKIP_CATEGORIES = frozenset(
         "outreach_intent",
         "outreach_reconciled",
         "question_generation_intent",
+        # CEO 思考日程 (think_plan.py): schedule/watch-list/todo bookkeeping,
+        # not world knowledge. Declared here so the projector does not report
+        # them as unmapped categories forever.
+        "think_topic",
+        "think_round",
+        "think_skipped",
+        "think_agenda_run",
+        "plan_without_action",
+        "think_plan_error",
+        # P3 记忆/知识运维类别：只作后台队列或统计，不是知识图谱节点。
+        # A-R2-3.3：知识库五类同样没有对得上的图谱类别（KG_CATEGORIES 不含 knowledge），
+        # 统一走 skip；要进图谱需主脑先批准在 KG_CATEGORIES 增加类别，届时从这里移出。
+        "knowledge.技术研究",
+        "knowledge.工程经验与踩坑",
+        "knowledge.工具与模型评测",
+        "knowledge.流程方法",
+        "knowledge.领域资料",
+        # A-R2-3.3：记忆事实类也没有对得上的图谱类别（KG_CATEGORIES 不含 memory），
+        # 按 D-P3-3 统一走 skip，而不是往 KG_CATEGORIES 里加新值。
+        "memory.fact",
+        "memory.requirement",
+        "memory.decision",
+        "memory.state_change",
+        "memory.commitment",
+        "memory.risk",
+        "memory.direction_change",
+        "memory.cross_session",
+        "memory.preference",
+        "memory.pending",
+        "memory.access",
+        "memory.promotion",
+        "knowledge.verify",
+        "knowledge.deprecate",
+        "knowledge.reuse",
     }
 )
 # Short public alias for callers inspecting the policy.
@@ -358,9 +394,18 @@ class KGProjector:
         product_home.make_private(self.root)
         self.mind_store = mind_store
         self.knowledge_graph = knowledge_graph
-        if Path(mind_store.path) != self.root / "mind.db":
+        # 2026-11-16 自查：按**真实路径**比较。validate_root 返回规范化路径
+        # （/var→/private/var），而 MindStore/KnowledgeGraph 可能保留未规范化写法，
+        # 直接比字符串会把同一文件判成两个（15 项测试因此全红）。
+        def _same(a: Path, b: Path) -> bool:
+            try:
+                return os.path.realpath(str(a)) == os.path.realpath(str(b))
+            except OSError:
+                return a == b
+
+        if not _same(Path(mind_store.path), self.root / "mind.db"):
             raise ValueError("MindStore must belong to projector root")
-        if Path(knowledge_graph.path) != self.root / "knowledge_graph.db":
+        if not _same(Path(knowledge_graph.path), self.root / "knowledge_graph.db"):
             raise ValueError("KnowledgeGraph must belong to projector root")
         self.batch_limit = batch_limit
         self.state_path = self.root / "kg_projector_state.json"

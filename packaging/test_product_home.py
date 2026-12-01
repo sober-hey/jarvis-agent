@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import os
 import pwd
+import stat
 import tempfile
 import unittest
 from pathlib import Path
@@ -34,19 +35,17 @@ class HomeTests(unittest.TestCase):
 
     def test_acceptance_tmp_root_keeps_source_and_host_guards(self) -> None:
         home = launcher.chat.home
-        # /tmp is a platform alias on macOS, not a caller-controlled symlink.
-        with tempfile.TemporaryDirectory(prefix="jarvis-acceptance-", dir="/tmp") as folder:
+        base = home.ACCEPTANCE_BASE_ALIAS.resolve(strict=True)
+        with tempfile.TemporaryDirectory(prefix="acceptance-", dir=base / "t") as folder:
             root = Path(folder)
             try:
                 accepted = home.validate_root(root, validation_mode="acceptance")
             except (TypeError, ValueError) as exc:
                 self.fail(f"acceptance temporary root rejected: {exc}")
             self.assertEqual(accepted, root.resolve())
-            with self.assertRaises(ValueError):
-                home.validate_root(root)
             for rejected in (
-                home.PROJECT / "jarvis-acceptance-forbidden",
-                home.HOST_ROOT / "jarvis-acceptance-forbidden",
+                home.PROJECT / "acceptance-forbidden",
+                home.HOST_ROOT / "acceptance-forbidden",
                 Path("/tmp/not-acceptance-data"),
             ):
                 with self.subTest(path=rejected), self.assertRaises(ValueError):
@@ -56,6 +55,124 @@ class HomeTests(unittest.TestCase):
             root.chmod(0o755)
             with self.assertRaises(ValueError):
                 home.validate_root(root, validation_mode="acceptance")
+
+    def test_acceptance_base_root_is_canonical_exact_and_private(self) -> None:
+        home = launcher.chat.home
+        base = home.ACCEPTANCE_BASE_ALIAS.resolve(strict=True)
+        acceptance_parent = base / "t"
+        self.assertTrue(acceptance_parent.is_dir())
+        self.assertFalse(acceptance_parent.is_symlink())
+
+        with tempfile.TemporaryDirectory(prefix="acceptance-", dir=acceptance_parent) as folder:
+            root = Path(folder)
+            self.assertEqual(stat.S_IMODE(root.stat().st_mode), 0o700)
+            self.assertEqual(home.validate_root(root, validation_mode="acceptance"), root)
+            with self.assertRaises(ValueError):
+                home.validate_root(root)
+
+            linked = root / "linked"
+            linked.symlink_to(root, target_is_directory=True)
+            with self.assertRaises(ValueError):
+                home.validate_root(linked, validation_mode="acceptance")
+
+            root.chmod(0o755)
+            with self.assertRaises(ValueError):
+                home.validate_root(root, validation_mode="acceptance")
+            with self.assertRaises(ValueError):
+                home.validate_root(root)
+            self.assertEqual(stat.S_IMODE(root.stat().st_mode), 0o755)
+            root.chmod(0o700)
+
+        arbitrary_prefix = acceptance_parent / "not-acceptance-root"
+        with self.assertRaises(ValueError):
+            home.validate_root(arbitrary_prefix, validation_mode="acceptance")
+
+        for rejected in (
+            home.PROJECT / "acceptance-forbidden",
+            home.HOST_ROOT / "acceptance-forbidden",
+            base / "work" / "acceptance-forbidden",
+            base / "data" / "acceptance-forbidden",
+        ):
+            with self.subTest(path=rejected), self.assertRaises(ValueError):
+                home.validate_root(rejected, validation_mode="acceptance")
+
+    def test_product_mode_rejects_acceptance_root_with_explicit_reason(self) -> None:
+        home = launcher.chat.home
+        parent = home.ACCEPTANCE_BASE_ALIAS.resolve(strict=True) / "t"
+        with tempfile.TemporaryDirectory(prefix="acceptance-", dir=parent) as folder:
+            root = Path(folder)
+            with self.assertRaisesRegex(
+                ValueError, "^Acceptance roots are not valid product data roots$"
+            ):
+                home.validate_root(root)
+
+    def test_product_mode_rejects_existing_acceptance_descendant(self) -> None:
+        home = launcher.chat.home
+        parent = home.ACCEPTANCE_BASE_ALIAS.resolve(strict=True) / "t"
+        with tempfile.TemporaryDirectory(prefix="acceptance-", dir=parent) as folder:
+            child = Path(folder) / "data" / "nested"
+            child.mkdir(mode=0o700, parents=True)
+            child.parent.chmod(0o700)
+            self.assertTrue(child.is_dir())
+            with self.assertRaisesRegex(
+                ValueError, "^Acceptance roots are not valid product data roots$"
+            ):
+                home.validate_root(child)
+
+    def test_product_mode_rejects_missing_acceptance_descendant(self) -> None:
+        home = launcher.chat.home
+        parent = home.ACCEPTANCE_BASE_ALIAS.resolve(strict=True) / "t"
+        with tempfile.TemporaryDirectory(prefix="acceptance-", dir=parent) as folder:
+            child = Path(folder) / "not-created" / "nested"
+            self.assertFalse(child.exists())
+            with self.assertRaisesRegex(
+                ValueError, "^Acceptance roots are not valid product data roots$"
+            ):
+                home.validate_root(child)
+            self.assertFalse(child.exists())
+
+    def test_acceptance_mode_rejects_existing_descendant_as_root(self) -> None:
+        home = launcher.chat.home
+        parent = home.ACCEPTANCE_BASE_ALIAS.resolve(strict=True) / "t"
+        with tempfile.TemporaryDirectory(prefix="acceptance-", dir=parent) as folder:
+            child = Path(folder) / "data" / "nested"
+            child.mkdir(mode=0o700, parents=True)
+            child.parent.chmod(0o700)
+            self.assertTrue(child.is_dir())
+            with self.assertRaisesRegex(
+                ValueError, "^Acceptance data must name one dedicated root$"
+            ):
+                home.validate_root(child, validation_mode="acceptance")
+
+    def test_acceptance_mode_rejects_missing_descendant_as_root(self) -> None:
+        home = launcher.chat.home
+        parent = home.ACCEPTANCE_BASE_ALIAS.resolve(strict=True) / "t"
+        with tempfile.TemporaryDirectory(prefix="acceptance-", dir=parent) as folder:
+            child = Path(folder) / "not-created" / "nested"
+            self.assertFalse(child.exists())
+            with self.assertRaisesRegex(
+                ValueError, "^Acceptance data must name one dedicated root$"
+            ):
+                home.validate_root(child, validation_mode="acceptance")
+            self.assertFalse(child.exists())
+
+    def test_acceptance_exact_root_keeps_internal_directories_and_files_usable(self) -> None:
+        home = launcher.chat.home
+        parent = home.ACCEPTANCE_BASE_ALIAS.resolve(strict=True) / "t"
+        with tempfile.TemporaryDirectory(prefix="acceptance-", dir=parent) as folder:
+            root = Path(folder)
+            for name in home.NAMES:
+                (root / name).mkdir(mode=0o700)
+            config = root / "engine-home" / "config.yaml"
+            config.write_text("model: offline-test\n")
+            config.chmod(0o600)
+            self.assertEqual(home.validate_root(root, validation_mode="acceptance"), root)
+            note = root / "tmp" / "internal-note"
+            note.write_text("keep")
+            note.chmod(0o600)
+            self.assertEqual(note.read_text(), "keep")
+            self.assertEqual(config.read_text(), "model: offline-test\n")
+            self.assertEqual(home.validate_root(root, validation_mode="acceptance"), root)
 
     def test_external_dedicated_root_is_reusable_without_changing_data(self) -> None:
         root = self.base / "data"
@@ -109,7 +226,9 @@ class HomeTests(unittest.TestCase):
                 self.assertEqual(path.exists(), existed)
         custom = self.base / "custom-hermes"
         with patch.dict(os.environ, {"HERMES_HOME": str(custom)}):
-            for path in (custom, custom / "data", self.base):
+            # A dedicated product root may contain its child engine home; only the
+            # custom host home itself and its descendants must remain protected.
+            for path in (custom, custom / "data"):
                 with self.subTest(path=path), self.assertRaises(launcher.LauncherError):
                     launcher.prepare_root(path)
         with patch.dict(os.environ, {"HERMES_ROOT": str(custom)}):

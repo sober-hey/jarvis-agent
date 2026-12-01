@@ -66,8 +66,9 @@ class EvolutionScheduler:
         self.root = Path(root).absolute()
         if ".." in self.root.parts:
             raise ValueError("schedule root cannot contain traversal")
-        if any(p.is_symlink() for p in (self.root, *self.root.parents)):
-            raise ValueError("schedule root cannot traverse symlinks")
+        # 2026-11-16 自查：统一走 path_guard（放行 /var /tmp /etc 系统别名，用户软链仍拒）。
+        from path_guard import reject_symlinks
+        reject_symlinks(self.root, "schedule root cannot traverse symlinks")
         info = self.root.stat()
         if (
             not stat.S_ISDIR(info.st_mode)
@@ -361,16 +362,12 @@ class EvolutionScheduler:
                 cycle = state["cycle"]
             notification = state["notification"]
             if notification and not notification.get("message_id"):
-                message_id = self.outreach.enqueue(
-                    notification["text"],
-                    reason="JARVIS 自进化提案待评审与授权",
-                    urgency="normal",
-                    channel="imessage",
-                    studying=False,
-                    dedupe_key=notification["dedupe_key"],
-                    now=datetime.fromtimestamp(now, UTC),
-                )
-                notification["message_id"] = str(message_id)
+                # 自进化是内部事务：走呈现层 → internal，只写内部账、进日报，不推送 Sir。
+                import presenter
+                verdict = presenter.notify_sir(
+                    self.root, kind="evolution_proposal", text=notification["text"],
+                    source="evolution", severity="normal")
+                notification["message_id"] = f"gate:{verdict}:{notification['dedupe_key']}"
                 self._save_state(state)
             cycle.update(
                 status="completed",

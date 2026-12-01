@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 import capabilities
 from curiosity import Curiosity
+from evidence_support import private_scratch_base
 from inner_loop import MindStore, Record
 from inner_runtime import InnerLoop
 from test_inner_loop import answer
@@ -17,9 +18,8 @@ from test_inner_loop import answer
 
 class BoundedRuntimeTests(unittest.TestCase):
     def setUp(self) -> None:
-        # Force isolated TMPDIR: avoid overlap with host Hermes home
-        isolated_tmp = Path.home() / ".jarvis" / "tmp-test"
-        isolated_tmp.mkdir(mode=0o700, parents=True, exist_ok=True)
+        # Isolated private TMPDIR: never the host Hermes home or real ~/.jarvis.
+        isolated_tmp = private_scratch_base()
         self.tmp = tempfile.TemporaryDirectory(dir=str(isolated_tmp))
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name).resolve()

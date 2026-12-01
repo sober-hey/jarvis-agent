@@ -5,9 +5,9 @@ from __future__ import annotations
 import base64
 import json
 import os
-from pathlib import Path
 import shutil
 import subprocess
+from pathlib import Path
 from typing import Any
 
 
@@ -20,7 +20,7 @@ def self_evaluate() -> dict[str, Any]:
         "domain": "ripgrep-backed literal-path code search and matching-line counts",
         "current_version": "sorted rg subprocess search with JSON content and NUL-delimited filenames",
         "known_limitations": [
-            "Requires an executable ripgrep; the bundled fallback path is specific to darwin-arm64.",
+            "Requires an executable ripgrep on PATH or at a known install path (Linux /usr/bin, /usr/local/bin, or the darwin-arm64 bundle).",
             "Result limits truncate parsed results only; rg output is captured in full before limiting, so memory use is not bounded by limit.",
             "Search follows rg ignore, hidden and binary-file defaults and has a fixed 60-second subprocess timeout.",
         ],
@@ -47,6 +47,8 @@ class CodeSearch:
             if rg_path is not None
             else [
                 shutil.which("rg"),
+                "/usr/bin/rg",
+                "/usr/local/bin/rg",
                 str(Path.home() / ".hermes/tools/ripgrep-15.2.0-darwin-arm64/rg"),
             ]
         )
@@ -63,8 +65,7 @@ class CodeSearch:
         result = subprocess.run(
             [self.rg_path, "--no-config", "--sort", "path", *arguments],
             stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            capture_output=True,
             timeout=60,
             check=False,
             cwd=cwd,

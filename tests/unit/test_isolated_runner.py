@@ -295,7 +295,11 @@ def test_timeout_kills_same_group_grandchild(tmp_path: Path) -> None:
     from jarvis.isolated_runner import IsolatedRunner
 
     marker = tmp_path / "descendant"
-    child = f"import time; from pathlib import Path; time.sleep(0.6); Path({str(marker)!r}).touch()"
+    # Timeout must outlast interpreter spawn + the script's own startup, otherwise the
+    # group is killed before "descendant started" is ever printed and the stdout
+    # assertion fails for a reason unrelated to descendant cleanup. The marker delay is
+    # kept clearly longer than the timeout so it can only appear if cleanup was missed.
+    child = f"import time; from pathlib import Path; time.sleep(4.0); Path({str(marker)!r}).touch()"
     script = tmp_path / "children.py"
     script.write_text(
         "import subprocess, sys, time\n"
@@ -303,12 +307,12 @@ def test_timeout_kills_same_group_grandchild(tmp_path: Path) -> None:
         "print('descendant started', flush=True)\n"
         "time.sleep(10)\n"
     )
-    result = IsolatedRunner(draft_fixture=True).run_subprocess(script, script_config(timeout_s=0.2))
+    result = IsolatedRunner(draft_fixture=True).run_subprocess(script, script_config(timeout_s=2.5))
     assert not result.success
     assert "timeout" in (result.error or "")
     assert result.return_code == -9
     assert "descendant started" in result.stdout
-    time.sleep(0.65)
+    time.sleep(2.0)
     assert not marker.exists()
 
 

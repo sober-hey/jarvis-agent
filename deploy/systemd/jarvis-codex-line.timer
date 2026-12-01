@@ -1,0 +1,13 @@
+[Unit]
+Description=每 5 分钟看一次 Codex 线路（到点才真探，节奏由 next_probe_at 决定）
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=5min
+# 机器停机错过的那次，开机后补一次。
+Persistent=true
+AccuracySec=1min
+Unit=jarvis-codex-line.service
+
+[Install]
+WantedBy=timers.target

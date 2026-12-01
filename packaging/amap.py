@@ -21,6 +21,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final
 
+import subprocess_env
+
 HOST: Final = "restapi.amap.com"
 BASE_URL: Final = "https://" + HOST
 USER_AGENT: Final = "jarvis-amap/1"
@@ -32,6 +34,24 @@ DEFAULT_RADIUS: Final = 1000
 MAX_RADIUS: Final = 50_000
 MAX_LIMIT: Final = 25
 _ERROR_CODE: Final = re.compile(r"[A-Za-z0-9_]{1,48}", re.ASCII)
+
+
+def _error_reason(code: Any, key: str) -> str:
+    """A bounded, key-free reason code for a failed (``status != "1"``) body.
+
+    The response is untrusted, so ``infocode`` may echo the request key straight
+    back. Restrict it to the error-code alphabet and drop it entirely if it
+    overlaps the key, so a ``status=0`` body can never smuggle the Web service
+    key into an :class:`AmapError` (or the ``error`` field of a result).
+    """
+    if isinstance(code, bool) or not isinstance(code, (str, int)):
+        return "amap_error"
+    text = str(code)
+    if key and key in text:
+        return "amap_error"
+    reason = f"amap_{text}"
+    return reason if _ERROR_CODE.fullmatch(reason) else "amap_error"
+
 
 type Transport = Callable[[urllib.request.Request, float], bytes]
 
@@ -92,11 +112,19 @@ _DEFAULT_KEY_FILE = Path.home() / ".jarvis" / "amap.key"
 
 
 def _key_from_file(path: Path) -> str:
-    """Read and validate a key from a file; raises ValueError on any failure."""
+    """Read and validate a key from a file; raises ValueError on any failure.
+
+    The redaction secret set (subprocess_env.known_credential_values) only
+    scans os.environ, so a key loaded from disk is registered explicitly
+    here; otherwise it would never be scrubbed out of tool output elsewhere
+    in the project (shell/MCP output, task_api results, ...).
+    """
     try:
-        return _valid_key(path.read_text(encoding="utf-8").strip())
+        key = _valid_key(path.read_text(encoding="utf-8").strip())
     except OSError as exc:
         raise ValueError(f"key file unreadable: {exc}") from exc
+    subprocess_env.register_secret(key)
+    return key
 
 
 def configured() -> bool:
@@ -288,7 +316,17 @@ class AmapClient:
             headers={"Accept": "application/json", "User-Agent": USER_AGENT},
             method="GET",
         )
-        body = self._transport(request, self.timeout)
+        try:
+            body = self._transport(request, self.timeout)
+        except AmapError:
+            raise
+        except Exception:
+            # Exception-desensitization boundary: the transport (an injected
+            # one in particular) may raise *anything*, and its message/args can
+            # carry the request URL -- which embeds the Web service key. Reduce
+            # any such failure to a bounded, key-free code and drop the original
+            # exception (`from None`) so nothing sensitive escapes the adapter.
+            raise AmapError("transport_error") from None
         if len(body) > MAX_BODY:
             raise AmapError("response_too_large")
         try:
@@ -298,9 +336,7 @@ class AmapClient:
         if not isinstance(payload, dict):
             raise AmapError("invalid_response")
         if str(payload.get("status")) != "1":
-            code = payload.get("infocode")
-            reason = f"amap_{code}" if isinstance(code, (str, int)) else "amap_error"
-            raise AmapError(reason)
+            raise AmapError(_error_reason(payload.get("infocode"), self._key))
         return payload
 
     def reverse_geocode(
@@ -436,7 +472,7 @@ def search_poi(
 
 def self_evaluate() -> dict[str, object]:
     """Describe source capabilities and gaps without accessing private state."""
-    from datetime import datetime, timezone
+    from datetime import datetime
 
     return {
         "module": "amap",
@@ -450,12 +486,20 @@ def self_evaluate() -> dict[str, object]:
             "response cache, rate limiter or retry scheduler is implemented.",
             "Fallback key-file reads validate key syntax but do not enforce "
             "product_config owner, permission or no-symlink policy.",
+            "The explicit-approval gate for live, key-bearing queries lives in the "
+            "capability dispatch (capabilities._execute_amap), not in this client, "
+            "so calling AmapClient directly bypasses it.",
+            "Transport failures are collapsed to a bounded 'transport_error' code on "
+            "purpose; the original exception type and request URL are dropped so the "
+            "key cannot leak, which trades away some debugging detail.",
         ],
         "improvement_directions": [
             "Add explicit pagination and a quota-aware cache with provenance "
             "and freshness metadata.",
             "Unify map key loading with a dedicated permission-checked "
             "credential boundary without exposing keys in diagnostics.",
+            "Push the explicit-approval gate down into AmapClient itself so every "
+            "call site, not just the capability dispatch, is covered.",
         ],
-        "last_evaluated_at": datetime.now(timezone.utc).isoformat(),
+        "last_evaluated_at": datetime.now(UTC).isoformat(),
     }

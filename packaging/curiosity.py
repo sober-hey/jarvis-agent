@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import hashlib
+import heapq
 import json
 import math
 import random
+import sqlite3
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any, cast
 
 import product_memory
+import memory_growth
 from inner_loop import MindStore, Record
 from inner_loop_fts import RecallIndex, task_query
 
@@ -35,6 +38,13 @@ MAX_HISTORICAL_ORIGINS_PER_ROUND = 32
 # A direct statement remains usable for a full decay interval. Confidence
 # decay alone must not create an immediate request to repeat that statement.
 SELF_REPORT_RECONFIRM_SECONDS = 30 * 86400.0
+# 服务端补写来源时一条缺口最多留这么多条 refs。超出时先丢**模型**点的那部分
+# （合并顺序是 历史 → 本轮输入 → 模型），已有保护不会被新版本挤掉。
+GAP_ORIGIN_REFS_MAX = 16
+# BRAIN-005: commit the pending-events cursor every N rows instead of opening
+# a fresh write transaction per row. Matches iter_entries' own read batch size
+# so one scan touches a bounded, size-independent number of transactions.
+CURSOR_COMMIT_BATCH = 256
 
 
 def self_evaluate() -> dict[str, Any]:
@@ -98,25 +108,56 @@ scheduler_question 只在无相关数据源且高不确定时提供一句询问�
 工具返回只有真正填补了目标空白才写 belief_updates；只证明工具有记录不等于回答了未知。
 """
 
+# origin_refs 的说明**只在 dlc 的 EPIPHANY / GAP_FILTER 开启时**拼进提示词。
+# 六个开关全 off 时提示词必须与现网逐字节一致（rdp3 high #2）：那段话会改变模型
+# 输出，而 off 档的承诺是"行为与改动前一样"，所以它不能常驻在 INSTRUCTIONS 里。
+ORIGIN_REFS_INSTRUCTIONS = """
+若这项空白是由某条具体记录引起的（Sir 说过的一句话、一条告警、一次工具结果），把那条记录的 id 写进可选字段
+origin_refs（数组，最多8条，只填上下文里出现过的 id）；它决定这条空白是否受保护，写不出就不写。
+"""
+
+
+def _origin_refs_active() -> bool:
+    """结构化来源这套东西要不要生效：EPIPHANY 或 GAP_FILTER 真的 ``on``。
+
+    只认 ``on``，不认 ``shadow``：shadow 的承诺是"行为不变"，而拼接提示词、
+    往缺口行里多写 origin_refs 都会改变落账内容与模型输出。
+    """
+    from dlc_port import flags
+
+    return flags.enabled("epiphany") or flags.enabled("gap_filter")
+
+
+def instructions() -> str:
+    """本轮的提示词：off 时逐字节等于 ``INSTRUCTIONS``（现网口径）。"""
+    return INSTRUCTIONS + ORIGIN_REFS_INSTRUCTIONS if _origin_refs_active() else INSTRUCTIONS
+
 
 def event_evidence(event: Record, catalog: list[Record]) -> Record | None:
     """Determine provenance mechanically; semantic interpretation stays with the model."""
-    data = event["payload"]["data"]
+    payload = event.get("payload")
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(data, dict):
+        # Rows without a "data" envelope (e.g. internal round markers such as
+        # {"round": N, ...}) carry no provenance; they are not evidence.
+        return None
     sense = data.get("sense_event")
     if isinstance(sense, dict):
         sense = cast(Record, sense)
         result = sense.get("payload", {})
+        source = str(sense.get("source"))
+        capability_source = {"digest:location": "overland", "digest:health": "health", "digest:mac": "activitywatch", "digest:day": "overland"}.get(source, source)
         capability = next(
             (
                 c
                 for c in catalog
-                if c.get("call", {}).get("arguments", {}).get("source") == sense.get("source")
+                if c.get("call", {}).get("arguments", {}).get("source") == capability_source
             ),
             None,
         )
         if (
             not capability
-            or event["source"] != "senses:" + str(sense.get("source"))
+            or event["source"] not in {"senses:" + source, source}
             or event["payload"]["kind"] != "tool_result"
             or sense.get("background_only")
             or result.get("synthetic")
@@ -189,6 +230,34 @@ def fingerprint(belief: Record, catalog: list[Record]) -> str:
     ).hexdigest()
 
 
+def _provenance_fingerprint(catalog: list[Record]) -> str:
+    """Cursor key for `_pending_events`: only fields `event_evidence` reads.
+
+    BRAIN-005: the pending-events cursor used to be keyed by a hash of the
+    *entire* catalog (via `context_capabilities`, which includes `available`,
+    `costs_money`, `security_sensitive`...). A capability flipping
+    `available` at runtime (inner_runtime.py, after an "unavailable" tool
+    result) changed that hash, which reset the cursor to seq 0 and forced a
+    full ledger rescan. `event_evidence()` only ever reads a capability's
+    `id` and `call.arguments.source`, so only those fields can legitimately
+    change what counts as provenance; everything else must not invalidate
+    the cursor.
+    """
+    projected = sorted(
+        (
+            {
+                "id": row.get("id"),
+                "source": row.get("call", {}).get("arguments", {}).get("source"),
+            }
+            for row in catalog
+        ),
+        key=lambda row: ("" if row["id"] is None else str(row["id"])),
+    )
+    return hashlib.sha256(
+        json.dumps(projected, ensure_ascii=False, sort_keys=True).encode()
+    ).hexdigest()
+
+
 class Curiosity:
     def __init__(self, store: MindStore) -> None:
         self.store = store
@@ -198,6 +267,7 @@ class Curiosity:
     def _prepare_history(self) -> None:
         """Derived, disposable projections; the append-only ledger stays authoritative."""
         with self.store.connection() as db:
+            memory_growth.prepare_origins(db)
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS curiosity_cursor_v1 (
                     catalog TEXT PRIMARY KEY, seq INTEGER NOT NULL
@@ -302,9 +372,12 @@ class Curiosity:
                     json_extract(payload,'$.data.result.status'));
             """)
 
-            if not db.execute(
-                "SELECT 1 FROM curiosity_cursor_v1 WHERE catalog='attention-v1'"
-            ).fetchone():
+            if not self.store.read(
+                db,
+                "SELECT 1 FROM curiosity_cursor_v1 WHERE catalog='attention-v1'",
+                point="curiosity_cursor_probe",
+                fetch="one",
+            ):
                 db.executescript("""
                     INSERT OR IGNORE INTO curiosity_question_latest_v1
                     SELECT json_extract(payload,'$.question_id'),MAX(seq),
@@ -325,26 +398,59 @@ class Curiosity:
                 """)
 
     def _pending_events(self, catalog: list[Record]) -> Iterator[Record]:
-        key = hashlib.sha256(json.dumps(catalog, sort_keys=True).encode()).hexdigest()
+        key = _provenance_fingerprint(catalog)
         with self.store.connection() as db:
-            row = db.execute(
-                "SELECT seq FROM curiosity_cursor_v1 WHERE catalog=?", (key,)
-            ).fetchone()
+            # 有界读：被 SQL 时间限制/写锁打断时重试一次（interrupted 先重装预算），
+            # 仍失败才抛，不再直接冒成整轮 curiosity 失败。
+            row = self.store.read(
+                db,
+                "SELECT seq FROM curiosity_cursor_v1 WHERE catalog=?",
+                (key,),
+                point="curiosity_cursor",
+                fetch="one",
+            )
             cutoff = int(row[0]) if row else 0
-        # Only new ledger rows are decoded. Restart resumes a durable cursor;
-        # catalog changes intentionally rebuild provenance against the new catalog.
-        for row in self.store.iter_entries(after_seq=cutoff):
-            with self.store.connection() as db:
+        # BRAIN-005: only the two categories this loop body actually handles
+        # are scanned/decoded; model_call/thought/recall/... rows (including
+        # large model contexts) are never touched. `key` is stable across a
+        # capability's `available` flipping at runtime (see
+        # _provenance_fingerprint), so that alone no longer resets `cutoff`
+        # to 0 and forces a full-ledger rescan.
+        merged = heapq.merge(
+            self.store.iter_entries(category="event", after_seq=cutoff),
+            self.store.iter_entries(category="belief_origin", after_seq=cutoff),
+            key=lambda entry: entry["seq"],
+        )
+        last_seq = cutoff
+        batched = 0
+        with self.store.connection() as db:
+            for row in merged:
                 if row["category"] == "event":
                     evidence = event_evidence(row, catalog)
-                    data = row["payload"]["data"]
+                    row_payload = row.get("payload")
+                    data = row_payload.get("data") if isinstance(row_payload, dict) else None
+                    if not isinstance(data, dict):
+                        # Internal round markers / non-envelope rows: nothing to
+                        # project into curiosity_pending; skip without crashing.
+                        last_seq = row["seq"]
+                        batched += 1
+                        if batched >= CURSOR_COMMIT_BATCH:
+                            db.execute(
+                                "INSERT INTO curiosity_cursor_v1 VALUES(?,?) "
+                                "ON CONFLICT(catalog) DO UPDATE SET seq=excluded.seq",
+                                (key, last_seq),
+                            )
+                            db.commit()
+                            batched = 0
+                        continue
                     if evidence or (
-                        row["payload"]["kind"] == "tool_result" and data.get("belief_id")
+                        row_payload["kind"] == "tool_result" and data.get("belief_id")
                     ):
                         handled = db.execute(
                             "SELECT 1 FROM entries WHERE category='belief_origin' "
-                            "AND json_extract(payload,'$.origin_id')=? LIMIT 1",
-                            (row["id"],),
+                            "AND json_extract(payload,'$.origin_id')=? "
+                            "UNION ALL SELECT 1 FROM memory_origin_handled_v1 WHERE origin_id=? LIMIT 1",
+                            (row["id"], row["id"]),
                         ).fetchone()
                         if not handled:
                             db.execute(
@@ -363,45 +469,76 @@ class Curiosity:
                         "DELETE FROM curiosity_pending_v1 WHERE catalog=? AND id=?",
                         (key, row["payload"]["origin_id"]),
                     )
+                last_seq = row["seq"]
+                batched += 1
+                # BRAIN-005: commit every CURSOR_COMMIT_BATCH rows instead of
+                # opening a fresh write transaction per row. INSERT OR IGNORE
+                # and the exact-match DELETE above are idempotent, so a crash
+                # mid-batch is safely re-processed from the last committed seq.
+                if batched >= CURSOR_COMMIT_BATCH:
+                    db.execute(
+                        "INSERT INTO curiosity_cursor_v1 VALUES(?,?) "
+                        "ON CONFLICT(catalog) DO UPDATE SET seq=excluded.seq",
+                        (key, last_seq),
+                    )
+                    db.commit()
+                    batched = 0
+            if batched:
                 db.execute(
                     "INSERT INTO curiosity_cursor_v1 VALUES(?,?) "
                     "ON CONFLICT(catalog) DO UPDATE SET seq=excluded.seq",
-                    (key, row["seq"]),
+                    (key, last_seq),
                 )
+
         # Pending work, not historical payloads. The identity index supplies the
         # newest timestamp (earlier seq wins ties), matching the old Python walk.
-        with self.store.connection() as db:
-            # Catalog-specific projections can be stale even after their cursor
-            # passed another catalog's receipt. Recheck the authoritative ledger.
-            # Unary + removes TEXT affinity so SQLite can use the JSON expression
-            # index for this correlated origin lookup (IDs are already strings).
-            rows = db.execute(
-                "SELECT p.*, e.payload,e.refs,e.category,e.created_at,e.source FROM "
-                "curiosity_pending_v1 p JOIN entries e ON e.seq=p.seq WHERE p.catalog=? "
-                "AND NOT EXISTS (SELECT 1 FROM entries o WHERE o.category='belief_origin' "
-                "AND json_extract(o.payload,'$.origin_id')=+p.id) "
-                "ORDER BY p.seq",
-                (key,),
-            )
-            while batch := rows.fetchmany(256):
-                for row in batch:
-                    result = dict(row)
-                    result["payload"] = json.loads(result["payload"])
-                    result["refs"] = json.loads(result["refs"])
-                    result["_evidence"] = (
-                        json.loads(result["evidence"]) if result["evidence"] else None
-                    )
-                    yield result
+        after_seq = 0
+        while True:
+            with self.store.connection() as db:
+                # Catalog-specific projections can be stale even after their cursor
+                # passed another catalog's receipt. Recheck the authoritative ledger.
+                # Unary + removes TEXT affinity so SQLite can use the JSON expression
+                # index for this correlated origin lookup (IDs are already strings).
+                #
+                # 分页有界读：整表游标扫到底会被 SQL 时间限制在 fetchmany 里打断
+                # （OperationalError: interrupted），一条也拿不到。改成每页 256 行、
+                # 每页一次 store.read（被锁/被打断时有界重试，interrupted 先重装
+                # 预算），失败仍抛给调用方，不返回假空列表。
+                rows = self.store.read(
+                    db,
+                    "SELECT p.*, e.payload,e.refs,e.category,e.created_at,e.source FROM "
+                    "curiosity_pending_v1 p JOIN entries e ON e.seq=p.seq WHERE p.catalog=? "
+                    "AND p.seq>? "
+                    "AND NOT EXISTS (SELECT 1 FROM entries o WHERE o.category='belief_origin' "
+                    "AND json_extract(o.payload,'$.origin_id')=+p.id) "
+                    "AND NOT EXISTS (SELECT 1 FROM memory_origin_handled_v1 h WHERE h.origin_id=p.id) "
+                    "ORDER BY p.seq LIMIT ?",
+                    (key, after_seq, CURSOR_COMMIT_BATCH),
+                    point="curiosity_pending",
+                )
+            for row in rows:
+                result = dict(row)
+                result["payload"] = json.loads(result["payload"])
+                result["refs"] = json.loads(result["refs"])
+                result["_evidence"] = (
+                    json.loads(result["evidence"]) if result["evidence"] else None
+                )
+                yield result
+            if len(rows) < CURSOR_COMMIT_BATCH:
+                return
+            after_seq = int(rows[-1]["seq"])
 
     def _acknowledge_historical(self, origins: list[tuple[str, str]]) -> None:
-        """One durable receipt per origin/belief, atomically checked under SQLite's writer lock.
-
-        Keep a receipt (rather than silently discarding evidence) so catalog
-        rebuilds/restarts know this origin was examined. Never revise old rows.
-        The caller bounds this batch, and one transaction avoids a commit storm.
-        """
+        """A historical semantic source gets one receipt; exact processed IDs remain handled."""
         with self.store.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            suppress = memory_growth.enabled()
+            if suppress:
+                memory_growth.sync_origins(db)
             for origin, identity in origins:
+                if suppress and memory_growth.historical_receipt(db, origin, identity):
+                    continue
+                receipt = uuid.uuid4().hex
                 db.execute(
                     "INSERT INTO entries(id,category,created_at,source,payload,refs) "
                     "SELECT ?, 'belief_origin', ?, 'curiosity', ?, ? "
@@ -409,7 +546,7 @@ class Curiosity:
                     "AND json_extract(payload,'$.origin_id')=? "
                     "AND json_extract(payload,'$.belief_id')=?)",
                     (
-                        uuid.uuid4().hex,
+                        receipt,
                         datetime.now(UTC).isoformat(),
                         json.dumps(
                             {
@@ -423,11 +560,22 @@ class Curiosity:
                         identity,
                     ),
                 )
+                if suppress:
+                    existing = db.execute(
+                        "SELECT id FROM entries WHERE category='belief_origin' "
+                        "AND json_extract(payload,'$.origin_id')=? "
+                        "AND json_extract(payload,'$.belief_id')=? "
+                        "AND json_extract(payload,'$.status')='historical_or_duplicate' ORDER BY seq LIMIT 1",
+                        (origin, identity),
+                    ).fetchone()
+                    if existing:
+                        memory_growth.remember_origin(db, origin, identity, existing[0])
 
     def _question_blocked(self, identity: str) -> bool:
         with self.store.connection() as db:
             return (
-                db.execute(
+                self.store.read(
+                    db,
                     "SELECT 1 FROM entries q WHERE q.category IN "
                     "('question_state','question_generation_intent','question_generation_failure') "
                     "AND (json_extract(q.payload,'$.question_id')=? OR "
@@ -437,7 +585,9 @@ class Curiosity:
                     "json_extract(q.payload,'$.question_id'))) "
                     "LIMIT 1",
                     ("scheduler:" + identity, identity),
-                ).fetchone()
+                    point="curiosity_question_blocked",
+                    fetch="one",
+                )
                 is not None
             )
 
@@ -445,11 +595,14 @@ class Curiosity:
         with self.store.connection() as db:
             if capability.get("implementation") != "senses_read_only":
                 return (
-                    db.execute(
+                    self.store.read(
+                        db,
                         "SELECT 1 FROM entries WHERE category='action' AND "
                         "json_extract(payload,'$.capability_id')=? LIMIT 1",
                         (capability["id"],),
-                    ).fetchone()
+                        point="curiosity_attempted",
+                        fetch="one",
+                    )
                     is not None
                 )
             sql = (
@@ -468,12 +621,150 @@ class Curiosity:
                     "json_extract(e.payload,'$.data.result.status')='available'))"
                 )
                 args.extend([now.isoformat(), HALF_LIVES[belief["source"]]])
-            return db.execute(sql + " LIMIT 1", args).fetchone() is not None
+            return self.store.read(db, sql + " LIMIT 1", args,
+                                   point="curiosity_attempted_belief", fetch="one") is not None
+
+    def _apply_dlc_dream_relief(self, beliefs: list[Record]) -> list[Record]:
+        """把梦境缓解折进缺口权重（dlc-port，默认关闭）。
+
+        只改**交给模型的那份副本**：账本里的 knowledge_gap payload 是历史，
+        一条都不改写（append-only）。缓解量来自 ``gap_relief`` 事件，多次入梦
+        可累加；降到 0.05 为止——权重再低，缺口还在池子里，不会被悄悄抹掉。
+
+        ``off`` 时返回同一个 list，连一次查询都不做。
+        """
+        try:
+            from dlc_port import dream_schedule, flags
+        except ImportError:
+            return beliefs
+        if flags.mode("dream") != flags.ON:
+            return beliefs
+        try:
+            totals = dream_schedule.relief_map(self.store)
+            if not totals:
+                return beliefs
+            return cast(list[Record], dream_schedule.apply_relief(beliefs, totals))
+        except Exception:  # noqa: BLE001 - 缓解算不出来不能挡住这一轮
+            return beliefs
+
+    def _gate_dlc_gaps(self, gaps: list[Record], round_number: int) -> list[Record]:
+        """缺口入池前的自指闸（dlc-port，默认关闭）。
+
+        上游 v0.9.18 立这道闸，是治"她讲机制的话被收割成执念"。搬来的原表只认
+        上游自己的词（执念/缺口/激素…），JARVIS 的噪声（召回超时/词法通道/
+        上下文预算）靠扩展表认。两张表分工写在 ``dlc_port.jarvis_ext`` 里。
+
+        ``off``：返回**同一个对象**，一条不碰，也不写账本。
+        ``shadow``：全部照收，写一条 ``dlc_shadow`` 说"本来会丢几条"。
+        ``on``：真丢，写一条 ``dlc_gap_gate``。
+        """
+        try:
+            from dlc_port import adapter, flags
+        except ImportError:  # 没装这份代码就等于没这道闸
+            return gaps
+        if flags.mode("gap_filter") == flags.OFF:
+            return gaps
+        # 结构化来源先判：Sir 或告警来源、正文却只含机制词的缺口不许被词表丢掉
+        # （rdp3 medium #5）。来源由账本行判定，模型自述的正文一律不参与。
+        kept, dropped = adapter.gap_decision(gaps, origins=self._dlc_gap_origins(gaps))
+        if not dropped:
+            return list(gaps) if kept is not gaps else gaps
+        summary: dict[str, Any] = {
+            "round": round_number,
+            "would_drop" if flags.mode("gap_filter") == flags.SHADOW else "dropped": len(dropped),
+            "reasons": {
+                code: sum(1 for row in dropped if row["reason_code"] == code)
+                for code in {row["reason_code"] for row in dropped}
+            },
+            "samples": [row["attribute"][:60] for row in dropped[:3]],
+        }
+        category = "dlc_shadow" if flags.mode("gap_filter") == flags.SHADOW else "dlc_gap_gate"
+        if category == "dlc_shadow":
+            summary["feature"] = "gap_filter"
+        self.store.append(category, summary, source="curiosity")
+        return cast(list[Record], kept)
+
+    def _dlc_gap_origins(self, gaps: list[Record]) -> list[str | None]:
+        """每条缺口的结构化来源——由账本行判定，不读模型自述（rdp3 medium #5）。"""
+        import mind_governance
+
+        origins: list[str | None] = []
+        for gap in gaps:
+            try:
+                origins.append(mind_governance.belief_origin(self.store, gap))
+            except (sqlite3.Error, KeyError, TypeError, ValueError):
+                # 判来源失败 = 来源不明，按受保护处理；不能因为一次查询失败就放行。
+                origins.append("unknown_origin")
+        return origins
+
+    def _stamp_dlc_gap_origins(
+        self, gaps: list[Record], inputs: Sequence[Mapping[str, Any]]
+    ) -> list[Record]:
+        """生成缺口时由**服务端**写来源，模型给的 ``origin_refs`` 只作补充。
+
+        红队 rdp3 medium #2：Sir 来源原来全靠模型自愿填那个可选字段，漏填就没有
+        保护；保护还只看最新版本，补写一版不带 refs 的缺口就把旧保护洗掉了。
+        这里按三条来写，顺序即优先级（截断时先丢模型的那部分）：
+
+        1. 账本历史行写过的 refs（跨版本并集，只增不减）；
+        2. 本轮输入事件里与缺口文本相关的 Sir 消息 / 告警 / K0 行；
+        3. 模型点名的 ``origin_refs``。
+
+        这整套只在 EPIPHANY / GAP_FILTER 真的 ``on`` 时生效；关闭时原样返回，
+        连一个字段都不多写（off 档与现网逐字节一致）。
+        """
+        if not _origin_refs_active():
+            return gaps
+        import mind_governance
+
+        # rdp5 medium #2：来源行不共用 context["events"] 那个通用窗口。Sir 说完一句，
+        # 随后 9 条传感器读数就把它挤出 8 条窗口；这里并上 24 小时窗口补漏。
+        window, window_failed = mind_governance.origin_window_rows(self.store)
+        in_context = {
+            str(row.get("id") or "") for row in inputs if isinstance(row, Mapping)
+        }
+        server_inputs: list[Mapping[str, Any]] = [
+            *inputs,
+            *(row for row in window if str(row.get("id") or "") not in in_context),
+        ]
+        stamped: list[Record] = []
+        for gap in gaps:
+            identity = gap_identity(str(gap["subject"]), str(gap["attribute"]))
+            prior, failed = mind_governance.stored_origin_refs(self.store, identity)
+            text = f"{gap.get('subject') or ''} {gap.get('attribute') or ''}"
+            server = mind_governance.input_origin_refs(server_inputs, text)
+            refs = gap.get("origin_refs")
+            model_refs = [
+                ref.strip()
+                for ref in (refs if isinstance(refs, list) else [])
+                if isinstance(ref, str) and ref.strip()
+            ]
+            merged: list[str] = []
+            for ref in [*prior, *server, *model_refs]:
+                if ref not in merged:
+                    merged.append(ref)
+            updated = dict(gap)
+            if merged:
+                updated["origin_refs"] = merged[:GAP_ORIGIN_REFS_MAX]
+            if failed or window_failed:
+                # 历史读不出来 ≠ 历史上没写过来源。按"来源不明"落 marker，
+                # 否则一次查询失败就把旧版本的保护洗成"干净"（rdp4 顺手修）。
+                # 来源窗口读失败同理（rdp5 medium #2）：认不出 ≠ 没有。
+                updated["origin_unknown"] = True
+            stamped.append(updated)
+        return stamped
 
     def discover(
-        self, gaps: list[Record], round_number: int, *, defer_excess: bool = False
+        self,
+        gaps: list[Record],
+        round_number: int,
+        *,
+        defer_excess: bool = False,
+        inputs: Sequence[Mapping[str, Any]] = (),
     ) -> None:
         """Persist model discoveries once; IDs are domain-neutral normalized labels."""
+        gaps = self._stamp_dlc_gap_origins(gaps, inputs)
+        gaps = self._gate_dlc_gaps(gaps, round_number)
         known = {gap_identity(b["subject"], b["attribute"]) for b in self.store.beliefs()}
         now = datetime.now(UTC).isoformat()
         accepted = 0
@@ -536,12 +827,15 @@ class Curiosity:
             return True
         with self.store.connection() as db:
             return (
-                db.execute(
+                self.store.read(
+                    db,
                     "SELECT 1 FROM entries WHERE category='conflict' AND "
                     "json_extract(payload,'$.belief_id')=? AND julianday(created_at)>julianday(?) "
                     "LIMIT 1",
                     (belief["belief_id"], verified.isoformat()),
-                ).fetchone()
+                    point="curiosity_question_eligible",
+                    fetch="one",
+                )
                 is not None
             )
 
@@ -549,12 +843,16 @@ class Curiosity:
         """Explain waiting work and reopen attention only on evidence, not ticks."""
         identity = belief["belief_id"]
         with self.store.connection() as db:
-            focus = db.execute(
+            focus = self.store.read(
+                db,
                 "SELECT e.seq,e.created_at FROM curiosity_focus_v1 f "
                 "JOIN entries e ON e.seq=f.seq WHERE f.identity=?",
                 (identity,),
-            ).fetchone()
-            waiting = db.execute(
+                point="curiosity_attention_focus",
+                fetch="one",
+            )
+            waiting = self.store.read(
+                db,
                 "SELECT q.seq,e.created_at FROM curiosity_question_latest_v1 q "
                 "JOIN entries e ON e.seq=q.seq WHERE q.state IN "
                 "('ask_sir','pending_sir_permission') AND q.question_id IN ("
@@ -562,14 +860,19 @@ class Curiosity:
                 "WHERE category='action_request' AND json_extract(payload,'$.belief_id')=?) "
                 "ORDER BY q.seq DESC LIMIT 1",
                 ("scheduler:" + identity, identity),
-            ).fetchone()
+                point="curiosity_attention_waiting",
+                fetch="one",
+            )
             cutoff = max(int(focus["seq"]) if focus else 0, int(waiting["seq"]) if waiting else 0)
             evidence = (
-                db.execute(
+                self.store.read(
+                    db,
                     "SELECT 1 FROM curiosity_evidence_v1 "
                     "WHERE identity IN (?, '*') AND seq>? LIMIT 1",
                     (identity, cutoff),
-                ).fetchone()
+                    point="curiosity_attention_evidence",
+                    fetch="one",
+                )
                 if waiting
                 else None
             )
@@ -598,6 +901,7 @@ class Curiosity:
         now = datetime.now(UTC)
         memories = [{k: m[k] for k in ("id", "content", "created_at", "version")} for m in memories]
         beliefs = self.store.beliefs()
+        beliefs = self._apply_dlc_dream_relief(beliefs)
         active_memory = {"memory:" + m["id"] for m in memories}
         # A deleted/corrected memory stops being a candidate; its history remains.
         beliefs = [b for b in beliefs if not b["memory_id"] or b["memory_id"] in active_memory]
@@ -742,139 +1046,219 @@ class Curiosity:
         memories = {m["origin_id"]: m for m in context["pending_memories"]}
         observations = {e["id"]: e for e in context["pending_observations"]}
         for update in updates:
-            origin = update["origin_id"]
-            if origin in memories:
-                memory = memories[origin]
-                identity, source, last_verified, memory_id = (
-                    origin,
-                    "self_report",
-                    memory["created_at"],
-                    origin,
-                )
-                if update["belief_id"] != identity:
-                    raise ValueError("Memory belief identity mismatch")
-                refs = [origin]
-            elif origin in observations and observations[origin]["payload"]["data"].get("evidence"):
-                event = observations[origin]
-                evidence = event_evidence(event, context.get("capabilities", []))
-                if evidence is None:
-                    raise ValueError("Invalid perception provenance")
-                identity = evidence["belief_id"]
-                old = next((b for b in self.store.beliefs() if b["belief_id"] == identity), None)
-                if update["belief_id"] not in {None, identity}:
-                    raise ValueError("Perception target mismatch")
-                source, last_verified, memory_id = (
-                    evidence["source"],
-                    evidence["verified_at"],
-                    old["memory_id"] if old else None,
-                )
-                stamp = datetime.fromisoformat(last_verified)
-                if stamp.tzinfo is None or stamp > datetime.now(UTC):
-                    raise ValueError("Invalid evidence time")
-                if old and stamp <= datetime.fromisoformat(old["last_verified"]):
-                    continue
-                refs = [origin] + ([identity] if old else [])
-                if old and update["conflict"]:
-                    self.store.append(
-                        "conflict",
-                        {
-                            "belief_id": identity,
-                            "previous_value": old["value"],
-                            "observed_value": update["value"],
-                            "current_source": source,
-                        },
-                        source="curiosity",
-                        refs=refs,
-                    )
-            elif origin in observations:
-                event = observations[origin]
-                identity = event["payload"]["data"]["belief_id"]
-                old = next(b for b in self.store.beliefs() if b["belief_id"] == identity)
-                if update["belief_id"] != identity:
-                    raise ValueError("Observation target mismatch")
-                # Tool delivery is not evidence about the person. Semantic labels
-                # may change; stable IDs alone determine the update target.
-                rows = context.get("cached_relevance", []) + (relevance or [])
-                matches = [r for r in rows if r["belief_id"] == identity]
-                source_rows = [r for r in matches if r["capability_id"] == event["source"]]
-                result = event["payload"]["data"]["result"]
-                capability = next(
-                    (c for c in context.get("capabilities", []) if c["id"] == event["source"]), None
-                )
-                verified_at = event["created_at"]
-                real_invalid = False
-                if capability and capability.get("implementation") == "senses_read_only":
-                    try:
-                        sampled = datetime.fromisoformat(result.get("sampled_at"))
-                        real_invalid = (
-                            result.get("status") != "available"
-                            or bool(result.get("backfill"))
-                            or result.get("source") != capability["call"]["arguments"]["source"]
-                            or sampled.tzinfo is None
-                            or sampled > datetime.now(UTC)
-                            or (
-                                old["source"] != "gap"
-                                and sampled <= datetime.fromisoformat(old["last_verified"])
-                            )
-                        )
-                        verified_at = sampled.isoformat()
-                    except (ValueError, TypeError):
-                        real_invalid = True
-                if (
-                    real_invalid
-                    or event["payload"]["data"]["result"].get("synthetic") is True
-                    or not source_rows
-                    or float(source_rows[-1]["score"]) <= 0
-                    or event["payload"]["data"]["result"].get("source_invalid") is True
-                    or event["payload"]["data"]["result"].get("invalid_source") is True
-                    or event["source"] not in {c["id"] for c in context.get("capabilities", [])}
-                    or event["created_at"] <= old["last_verified"]
-                    or (matches and all(float(r["score"]) == 0 for r in matches))
-                ):
-                    self.store.append(
-                        "belief_origin",
-                        {
-                            "origin_id": origin,
-                            "belief_id": identity,
-                            "status": "attempted_no_evidence",
-                        },
-                        source="curiosity",
-                        refs=[origin, identity],
-                    )
-                    continue
-                source, last_verified, memory_id = "observed", verified_at, old["memory_id"]
-                refs = [origin, identity]
-                if update["conflict"]:
-                    self.store.append(
-                        "conflict",
-                        {
-                            "belief_id": identity,
-                            "previous_value": old["value"],
-                            "observed_value": update["value"],
-                            "current_source": "observed",
-                        },
-                        source="curiosity",
-                        refs=refs,
-                    )
-            else:
-                raise ValueError("Unknown belief origin")
-            self.store.append_belief(
-                belief_id=identity,
-                subject=update["subject"],
-                attribute=update["attribute"],
-                value=update["value"],
-                source=source,
-                confidence=INITIAL_CONFIDENCE[source],
-                last_verified=last_verified,
-                importance=float(update["importance"]),
-                memory_id=memory_id,
-                refs=refs,
+            # One malformed update must never abort the whole round: a raise here
+            # used to propagate out of step() as validation_error
+            # field=belief_update_evidence, and because nothing was acknowledged
+            # the same pending row was re-selected next round (事故
+            # 20261029-230053: 6 consecutive "Invalid evidence time"). The
+            # non-evidence path already degraded per-row via
+            # status="attempted_no_evidence"; this applies the same isolation to
+            # the evidence path, with an audit row and an explicit ack so an
+            # undeliverable row cannot poison every following round.
+            try:
+                self._apply_update(update, memories, observations, context, relevance or [])
+            except ValueError as exc:
+                # Only ValueError: every rejection _apply_update raises is a
+                # data-level ValueError, so a KeyError/TypeError here is a real
+                # bug and must surface instead of being filed as "bad row".
+                self._reject_update(update, memories, observations, exc)
+
+    def _apply_update(
+        self,
+        update: Record,
+        memories: dict[str, Record],
+        observations: dict[str, Record],
+        context: Record,
+        relevance: list[Record],
+    ) -> None:
+        origin = update["origin_id"]
+        if origin in memories:
+            memory = memories[origin]
+            identity, source, last_verified, memory_id = (
+                origin,
+                "self_report",
+                memory["created_at"],
+                origin,
             )
+            if update["belief_id"] != identity:
+                raise ValueError("Memory belief identity mismatch")
+            refs = [origin]
+        elif origin in observations and observations[origin]["payload"]["data"].get("evidence"):
+            event = observations[origin]
+            evidence = event_evidence(event, context.get("capabilities", []))
+            if evidence is None:
+                raise ValueError("Invalid perception provenance")
+            identity = evidence["belief_id"]
+            old = next((b for b in self.store.beliefs() if b["belief_id"] == identity), None)
+            if update["belief_id"] not in {None, identity}:
+                raise ValueError("Perception target mismatch")
+            source, last_verified, memory_id = (
+                evidence["source"],
+                evidence["verified_at"],
+                old["memory_id"] if old else None,
+            )
+            stamp = datetime.fromisoformat(last_verified)
+            if stamp.tzinfo is None or stamp > datetime.now(UTC):
+                raise ValueError("Invalid evidence time")
+            if old and stamp <= datetime.fromisoformat(old["last_verified"]):
+                return
+            refs = [origin] + ([identity] if old else [])
+            if old and update["conflict"]:
+                self.store.append(
+                    "conflict",
+                    {
+                        "belief_id": identity,
+                        "previous_value": old["value"],
+                        "observed_value": update["value"],
+                        "current_source": source,
+                    },
+                    source="curiosity",
+                    refs=refs,
+                )
+        elif origin in observations:
+            event = observations[origin]
+            identity = event["payload"]["data"]["belief_id"]
+            old = next((b for b in self.store.beliefs() if b["belief_id"] == identity), None)
+            if old is None:
+                # A tool result for an identity we no longer hold (belief pruned
+                # or never created) used to raise StopIteration out of update(),
+                # which aborted the entire round on every retry. Same class as
+                # "Invalid evidence time": reject this row, keep the round.
+                raise ValueError("Unknown observation target")
+            if update["belief_id"] != identity:
+                raise ValueError("Observation target mismatch")
+            # Tool delivery is not evidence about the person. Semantic labels
+            # may change; stable IDs alone determine the update target.
+            rows = context.get("cached_relevance", []) + (relevance or [])
+            matches = [r for r in rows if r["belief_id"] == identity]
+            source_rows = [r for r in matches if r["capability_id"] == event["source"]]
+            result = event["payload"]["data"]["result"]
+            capability = next(
+                (c for c in context.get("capabilities", []) if c["id"] == event["source"]), None
+            )
+            verified_at = event["created_at"]
+            real_invalid = False
+            if capability and capability.get("implementation") == "senses_read_only":
+                try:
+                    sampled = datetime.fromisoformat(result.get("sampled_at"))
+                    real_invalid = (
+                        result.get("status") != "available"
+                        or bool(result.get("backfill"))
+                        or result.get("source") != capability["call"]["arguments"]["source"]
+                        or sampled.tzinfo is None
+                        or sampled > datetime.now(UTC)
+                        or (
+                            old["source"] != "gap"
+                            and sampled <= datetime.fromisoformat(old["last_verified"])
+                        )
+                    )
+                    verified_at = sampled.isoformat()
+                except (ValueError, TypeError):
+                    real_invalid = True
+            if (
+                real_invalid
+                or event["payload"]["data"]["result"].get("synthetic") is True
+                or not source_rows
+                or float(source_rows[-1]["score"]) <= 0
+                or event["payload"]["data"]["result"].get("source_invalid") is True
+                or event["payload"]["data"]["result"].get("invalid_source") is True
+                or event["source"] not in {c["id"] for c in context.get("capabilities", [])}
+                or event["created_at"] <= old["last_verified"]
+                or (matches and all(float(r["score"]) == 0 for r in matches))
+            ):
+                self.store.append(
+                    "belief_origin",
+                    {
+                        "origin_id": origin,
+                        "belief_id": identity,
+                        "status": "attempted_no_evidence",
+                    },
+                    source="curiosity",
+                    refs=[origin, identity],
+                )
+                return
+            source, last_verified, memory_id = "observed", verified_at, old["memory_id"]
+            refs = [origin, identity]
+            if update["conflict"]:
+                self.store.append(
+                    "conflict",
+                    {
+                        "belief_id": identity,
+                        "previous_value": old["value"],
+                        "observed_value": update["value"],
+                        "current_source": "observed",
+                    },
+                    source="curiosity",
+                    refs=refs,
+                )
+        else:
+            raise ValueError("Unknown belief origin")
+        self.store.append_belief(
+            belief_id=identity,
+            subject=update["subject"],
+            attribute=update["attribute"],
+            value=update["value"],
+            source=source,
+            confidence=INITIAL_CONFIDENCE[source],
+            last_verified=last_verified,
+            importance=float(update["importance"]),
+            memory_id=memory_id,
+            refs=refs,
+        )
+        self.store.append(
+            "belief_origin",
+            {"origin_id": origin, "belief_id": identity},
+            source="curiosity",
+            refs=refs,
+        )
+
+    def _reject_update(
+        self,
+        update: Record,
+        memories: dict[str, Record],
+        observations: dict[str, Record],
+        exc: Exception,
+    ) -> None:
+        """Drop a single un-applicable belief update, with an audit trail.
+
+        Never weakens a check: the update is still rejected exactly as before,
+        and the reason/type are recorded in the ledger. What changes is the
+        blast radius -- one bad row no longer fails every other belief update
+        and thought in the round. When the origin is a pending observation or
+        memory the origin is acknowledged with an explicit status, because an
+        unacknowledged row is re-selected next round and would fail forever.
+        """
+        origin = update.get("origin_id")
+        reason = str(exc)[:300]
+        detail: Record = {
+            "field": "belief_update_evidence",
+            "reason": reason,
+            "error_type": type(exc).__name__,
+            "origin_id": origin,
+            "belief_id": update.get("belief_id"),
+            "action": "belief_update_dropped",
+        }
+        identity = None
+        if isinstance(origin, str) and origin in observations:
+            data = observations[origin].get("payload", {}).get("data") or {}
+            identity = data.get("belief_id") or origin
+            evidence = data.get("evidence") or {}
+            detail["sampled_at"] = evidence.get("verified_at")
+            detail["capability_id"] = evidence.get("capability_id")
+        elif isinstance(origin, str) and origin in memories:
+            identity = origin
+        refs = [r for r in (origin, identity) if isinstance(r, str)]
+        self.store.append("validation_degraded", detail, source="curiosity", refs=refs)
+        if isinstance(origin, str) and identity:
             self.store.append(
                 "belief_origin",
-                {"origin_id": origin, "belief_id": identity},
+                {
+                    "origin_id": origin,
+                    "belief_id": identity,
+                    "status": "rejected_invalid_evidence",
+                },
                 source="curiosity",
-                refs=refs,
+                refs=[origin, identity],
             )
 
     def decide(
@@ -957,14 +1341,17 @@ class Curiosity:
         # Any blocked attempt for this belief also suppresses a source-free ask.
         for b in beliefs:
             with self.store.connection() as db:
-                historical = db.execute(
+                historical = self.store.read(
+                    db,
                     "SELECT json_extract(payload,'$.capability_id') FROM entries "
                     "WHERE category='action' AND json_extract(payload,'$.belief_id')=? "
                     "AND json_extract(payload,'$.capability_id') NOT IN ("
                     + ",".join("?" for _ in real_ids)
                     + ") LIMIT 1",
                     (b["belief_id"], *real_ids),
-                ).fetchone()
+                    point="curiosity_historical_attempt",
+                    fetch="one",
+                )
             if historical:
                 attempted.add((b["belief_id"], historical[0]))
         delivered = {
@@ -1009,10 +1396,13 @@ class Curiosity:
                 source_answerable = {
                     b["belief_id"]
                     for b in beliefs
-                    if db.execute(
+                    if self.store.read(
+                        db,
                         "SELECT 1 FROM curiosity_resolvable_v1 WHERE belief_id=? LIMIT 1",
                         (b["belief_id"],),
-                    ).fetchone()
+                        point="curiosity_source_answerable",
+                        fetch="one",
+                    )
                 }
             high = sorted(
                 (
@@ -1053,20 +1443,30 @@ class Curiosity:
             # Query only unresolved requests; historical identities stay in SQL.
             requests: list[Record] = []
             if not real_ids:
-                with self.store.connection() as db:
-                    cursor = db.execute(
-                        "SELECT r.* FROM entries r WHERE r.category='action_request' "
-                        "AND NOT EXISTS(SELECT 1 FROM entries q WHERE q.category IN "
-                        "('question_state','question_generation_intent',"
-                        "'question_generation_failure') "
-                        "AND json_extract(q.payload,'$.question_id')="
-                        "json_extract(r.payload,'$.question_id')) "
-                        "ORDER BY r.seq"
-                    )
-                    while batch := cursor.fetchmany(256):
-                        requests.extend(
-                            {**dict(r), "payload": json.loads(r["payload"])} for r in batch
+                after_seq = 0
+                while True:
+                    with self.store.connection() as db:
+                        # 分页有界读（同 _pending_events）：游标整扫会被时间限制在
+                        # fetchmany 里打断，且这里没有任何降级余地。
+                        batch = self.store.read(
+                            db,
+                            "SELECT r.* FROM entries r WHERE r.category='action_request' "
+                            "AND r.seq>? "
+                            "AND NOT EXISTS(SELECT 1 FROM entries q WHERE q.category IN "
+                            "('question_state','question_generation_intent',"
+                            "'question_generation_failure') "
+                            "AND json_extract(q.payload,'$.question_id')="
+                            "json_extract(r.payload,'$.question_id')) "
+                            "ORDER BY r.seq LIMIT ?",
+                            (after_seq, CURSOR_COMMIT_BATCH),
+                            point="curiosity_action_requests",
                         )
+                    requests.extend(
+                        {**dict(r), "payload": json.loads(r["payload"])} for r in batch
+                    )
+                    if len(batch) < CURSOR_COMMIT_BATCH:
+                        break
+                    after_seq = int(batch[-1]["seq"])
             for request in requests:
                 p = request["payload"]
                 # New question gaps are always scored, including fixture catalogs.
@@ -1152,6 +1552,12 @@ def gap_identity(subject: str, attribute: str) -> str:
 def validate_gaps(raw: Any) -> list[Record]:
     if not isinstance(raw, list) or len(cast(list[object], raw)) > 16:
         raise ValueError("Bounded knowledge gaps required")
+    # 结构化来源只在 EPIPHANY / GAP_FILTER 开启时才有意义。关着的时候这条校验
+    # 与现网逐字节一致：多出的字段照样整批拒收，闸不存在时不许悄悄放宽口径
+    # （rdp3 high #2）。
+    origin_refs_on = _origin_refs_active()
+    required = {"subject", "attribute", "importance", "reason"}
+    allowed = required | {"origin_refs"} if origin_refs_on else required
     gaps: list[Record] = []
     for item in cast(list[object], raw):
         # Coerce bare strings to the required object shape.
@@ -1171,7 +1577,11 @@ def validate_gaps(raw: Any) -> list[Record]:
         if not isinstance(item, dict):
             raise ValueError("Knowledge gap object")
         row = cast(Record, item)
-        if set(row) != {"subject", "attribute", "importance", "reason"}:
+        # ``origin_refs`` is optional: the ledger rows that made this gap visible
+        # (a Sir message, an alert). The model may only *cite* them; the labels
+        # come from the rows themselves (mind_governance._origin_of), so this can
+        # add protection but never remove it.
+        if not required <= set(row) or not set(row) <= allowed:
             raise ValueError("Knowledge gap fields")
         if any(
             not isinstance(row[k], str) or not row[k].strip() or len(row[k]) > 1000
@@ -1180,6 +1590,21 @@ def validate_gaps(raw: Any) -> list[Record]:
             raise ValueError("Knowledge gap text")
         if type(row["importance"]) not in {int, float} or not 0 <= row["importance"] <= 1:
             raise ValueError("Knowledge gap importance")
+        if "origin_refs" in row:
+            refs = row["origin_refs"]
+            items = cast(list[object], refs) if isinstance(refs, list) else None
+            cleaned = [
+                ref.strip()
+                for ref in (items or [])
+                if isinstance(ref, str) and ref.strip() and len(ref) <= 64
+            ]
+            # 不合规的来源**丢弃并标 unknown_origin**，不拒整批：批里其他缺口是
+            # 好的，而且来源不明本来就该按受保护处理（fail closed），不是丢掉。
+            if items is None or len(items) > 8 or len(cleaned) != len(items):
+                row.pop("origin_refs", None)
+                row["origin_unknown"] = True
+            else:
+                row["origin_refs"] = cleaned
         gaps.append(row)
     return gaps
 

@@ -1,11 +1,13 @@
 "use strict";
 (() => {
+  // 统一入口把本页挂在 /chat/ 下（nginx 已剥前缀）；直连 127.0.0.1:8767 时退化为 ''。
+  const APP_BASE = new URL('.', location.href).pathname.replace(/\/$/, '');
   const list = document.querySelector("#memory-list");
   const notice = document.querySelector("#memory-notice");
   const refresh = document.querySelector("#memory-refresh");
   async function load() {
     try {
-      const response = await fetch("/api/memories", {cache: "no-store"});
+      const response = await fetch(APP_BASE + "/api/memories", {cache: "no-store"});
       if (!response.ok) throw new Error("读取失败");
       const data = await response.json();
       list.replaceChildren();
@@ -26,7 +28,7 @@
         async function edit(action, payload) {
           save.disabled = remove.disabled = true;
           try {
-            const result = await fetch(`/api/memories/${fact.id}/${action}`, {
+            const result = await fetch(`${APP_BASE}/api/memories/${fact.id}/${action}`, {
               method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(payload)
             });
             if (!result.ok) {

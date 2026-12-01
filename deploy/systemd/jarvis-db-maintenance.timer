@@ -1,0 +1,13 @@
+[Unit]
+Description=每天 04:30 触发 JARVIS 数据库维护
+
+[Timer]
+OnCalendar=*-*-* 04:30:00
+# 机器 04:30 关着时，开机后补跑一次（错过就补，但只补一次）。
+Persistent=true
+# 不要和上一次撞车：上一次还没跑完就跳过这一轮。
+AccuracySec=1min
+Unit=jarvis-db-maintenance.service
+
+[Install]
+WantedBy=timers.target

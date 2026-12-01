@@ -13,7 +13,9 @@
     <string>--data-root</string><string>/ABSOLUTE/jarvis-data</string>
     <string>--config</string><string>/ABSOLUTE/jarvis-config/config.json</string>
     <string>--key-file</string><string>/ABSOLUTE/jarvis-config/provider.key</string>
-    <string>--port</string><string>8765</string>
+    <!-- ENG-010: 8767 is the Web panel port; 8765 belongs to the separate voice
+         gateway process and must not be reused here. -->
+    <string>--port</string><string>8767</string>
   </array>
   <key>WorkingDirectory</key><string>/ABSOLUTE/jarvis</string>
   <key>RunAtLoad</key><true/>

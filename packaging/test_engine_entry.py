@@ -230,15 +230,211 @@ print(json.dumps(p.counts()))
         self.assertIn("Requires -I -S -B", json.loads(result.stdout)["error"]["detail"])
 
 
+class ForwardedSwitchTests(unittest.TestCase):
+    """F1: the child only sees semantic recall when these three values cross over.
+
+    The child environment is a fixed allowlist, so before this the child always
+    read ``recall_mode() == "off"`` and every parent-side prefetch was dead mail.
+    These cases need no product interpreter: they exercise the pure builder.
+    """
+
+    ROOT = Path("/jarvis-switch-tests-not-created")
+    SWITCHES = ("JARVIS_SEMANTIC_RECALL_MODE", "JARVIS_SEMANTIC_RERANK", "JARVIS_EMBEDDING_MODEL")
+    # The fixed part of the child environment, independent of any switch.
+    FIXED_KEYS = frozenset(
+        {
+            "HOME",
+            "HERMES_HOME",
+            "JARVIS_HOME",
+            "HERMES_RUNTIME_DIR",
+            "TMPDIR",
+            "XDG_CACHE_HOME",
+            "XDG_CONFIG_HOME",
+            "PATH",
+            "LANG",
+            "PYTHONNOUSERSITE",
+            "PYTHONDONTWRITEBYTECODE",
+            "UV_OFFLINE",
+            "UV_PYTHON_DOWNLOADS",
+            "PIP_NO_INDEX",
+        }
+    )
+
+    def setUp(self) -> None:
+        self.prior = dict(os.environ)
+        self.addCleanup(self._restore)
+        for name in self.SWITCHES:
+            os.environ.pop(name, None)
+        engine._forward_warned_at.clear()
+
+    def _restore(self) -> None:
+        os.environ.clear()
+        os.environ.update(self.prior)
+        engine._forward_warned_at.clear()
+
+    def test_allowed_switch_values_are_forwarded_by_value(self) -> None:
+        os.environ.update(
+            {
+                "JARVIS_SEMANTIC_RECALL_MODE": " On ",
+                "JARVIS_SEMANTIC_RERANK": "on",
+                "JARVIS_EMBEDDING_MODEL": "qwen3.7-text-embedding",
+            }
+        )
+        env = engine.environment(self.ROOT)
+        self.assertEqual(env["JARVIS_SEMANTIC_RECALL_MODE"], "on")  # normalised
+        self.assertEqual(env["JARVIS_SEMANTIC_RERANK"], "on")
+        self.assertEqual(env["JARVIS_EMBEDDING_MODEL"], "qwen3.7-text-embedding")
+        # Isolation is unchanged: the fixed allowlist plus these three only.
+        self.assertEqual(set(env) - set(self.SWITCHES), set(self.FIXED_KEYS))
+        self.assertEqual({key for key in env if key in self.SWITCHES}, set(self.SWITCHES))
+
+    def test_absent_switches_leave_the_environment_exactly_as_before(self) -> None:
+        env = engine.environment(self.ROOT)
+        self.assertFalse([key for key in env if key in self.SWITCHES])
+        self.assertEqual(set(env), set(self.FIXED_KEYS))
+
+    def test_direct_answer_switch_reaches_the_child_without_widening_the_allowlist(self) -> None:
+        """dlg-l0: JARVIS_L0_MODE is a switch, so it must cross over like the rest.
+
+        The child only reads the switch through the fixed allowlist; an unknown
+        value must be dropped rather than forwarded verbatim.
+        """
+        self.assertEqual(engine.FORWARDED_CHOICES["JARVIS_L0_MODE"], ("off", "shadow", "on"))
+        os.environ["JARVIS_L0_MODE"] = " Shadow "
+        env = engine.environment(self.ROOT)
+        self.assertEqual(env["JARVIS_L0_MODE"], "shadow")  # normalised
+        self.assertEqual(set(env) - {"JARVIS_L0_MODE"}, set(self.FIXED_KEYS))
+        os.environ["JARVIS_L0_MODE"] = "always"
+        with self.assertLogs(engine._logger.name, level="WARNING"):
+            env = engine.environment(self.ROOT)
+        self.assertNotIn("JARVIS_L0_MODE", env)
+        self.assertEqual(set(env), set(self.FIXED_KEYS))
+
+    def test_unknown_values_are_dropped_with_one_limited_warning(self) -> None:
+        os.environ.update(
+            {
+                "JARVIS_SEMANTIC_RECALL_MODE": "maybe",
+                "JARVIS_SEMANTIC_RERANK": "sometimes",
+                "JARVIS_EMBEDDING_MODEL": "gpt-4o-mini",
+            }
+        )
+        with self.assertLogs(engine._logger.name, level="WARNING") as logs:
+            for _ in range(3):  # rate-limited: one line per key, not per call
+                env = engine.environment(self.ROOT)
+        self.assertFalse([key for key in env if key in self.SWITCHES])
+        self.assertEqual(len(logs.records), 3)
+        rendered = "\n".join(logs.output)
+        for name in self.SWITCHES:
+            self.assertIn(name, rendered)
+        for value in ("maybe", "sometimes", "gpt-4o-mini"):
+            self.assertNotIn(value, rendered)  # the rejected value is never logged
+
+    def test_credentials_proxies_and_host_home_are_never_forwarded(self) -> None:
+        os.environ.update(
+            {
+                "DASHSCOPE_API_KEY": "sk-test-NEVER-FORWARD-0123456789",
+                "OPENAI_API_KEY": "sk-test-NEVER-FORWARD-9876543210",
+                "HTTPS_PROXY": "http://proxy.invalid:8080",
+                "HTTP_PROXY": "http://proxy.invalid:8080",
+                "PYTHONPATH": str(engine.HOST),
+                "JARVIS_SEMANTIC_RECALL_MODE": "on",
+            }
+        )
+        env = engine.environment(self.ROOT)
+        for name in (
+            "DASHSCOPE_API_KEY",
+            "OPENAI_API_KEY",
+            "HTTPS_PROXY",
+            "HTTP_PROXY",
+            "PYTHONPATH",
+        ):
+            self.assertNotIn(name, env)
+        self.assertNotIn("NEVER-FORWARD", json.dumps(env))
+        self.assertNotIn("proxy.invalid", json.dumps(env))
+        self.assertEqual(env["HOME"], str(self.ROOT / "home"))
+        self.assertEqual(env["PATH"], "/nonexistent")
+        # The one allowed switch still passes; nothing else came along.
+        self.assertEqual(env["JARVIS_SEMANTIC_RECALL_MODE"], "on")
+        self.assertEqual(set(env) - {"JARVIS_SEMANTIC_RECALL_MODE"}, set(self.FIXED_KEYS))
+
+    def test_allowed_values_match_semantic_memory(self) -> None:
+        """The allowlist is duplicated (this module must not import product code
+        under -I -S); this is the one assertion that keeps the copy honest."""
+        import semantic_memory
+
+        self.assertEqual(
+            engine.FORWARDED_CHOICES[engine.MODE_ENV], tuple(semantic_memory.MODES)
+        )
+        self.assertEqual(engine.FORWARDED_CHOICES[engine.RERANK_ENV], ("off", "on"))
+        self.assertEqual(
+            engine.FORWARDED_CHOICES[engine.MODEL_ENV],
+            tuple(semantic_memory.EMBEDDING_MODELS),
+        )
+        self.assertEqual(engine.MODE_ENV, semantic_memory.MODE_ENV)
+        self.assertEqual(engine.RERANK_ENV, semantic_memory.RERANK_ENV)
+        self.assertEqual(engine.MODEL_ENV, semantic_memory.MODEL_ENV)
+
+
+class VendorFinderMetadataTests(unittest.TestCase):
+    """Finder litter must not brick the engine; loadable bytecode must still be refused.
+
+    Pure path logic against a private temp tree -- needs no product interpreter and
+    never touches the real vendor directory.
+    """
+
+    def setUp(self) -> None:
+        import tempfile
+
+        self._tmp = tempfile.TemporaryDirectory()
+        self.vendor = Path(self._tmp.name) / "upstream"
+        (self.vendor / "pkg").mkdir(parents=True)
+        (self.vendor / "pkg/a.py").write_text("x = 1\n")
+        (self.vendor / "b.txt").write_text("b\n")
+        self._real_vendor = engine.VENDOR
+        engine.VENDOR = self.vendor
+
+    def tearDown(self) -> None:
+        engine.VENDOR = self._real_vendor
+        self._tmp.cleanup()
+
+    def test_ds_store_and_appledouble_do_not_change_signature(self) -> None:
+        before = engine._tree_signature("manifest")
+        (self.vendor / ".DS_Store").write_bytes(b"finder")
+        (self.vendor / "pkg/.DS_Store").write_bytes(b"finder")
+        (self.vendor / "pkg/._a.py").write_bytes(b"appledouble")
+        self.assertEqual(engine._tree_signature("manifest"), before)
+        self.assertEqual(len(engine._vendor_files()), 2)
+
+    def test_pycache_is_still_counted_and_named_in_error(self) -> None:
+        before_signature, before_count = engine._tree_signature("manifest")
+        cache = self.vendor / "pkg/__pycache__"
+        cache.mkdir()
+        (cache / "a.cpython-314.pyc").write_bytes(b"\0")
+        signature, count = engine._tree_signature("manifest")
+        self.assertEqual(count, before_count + 1)
+        self.assertNotEqual(signature, before_signature)
+        message = str(engine._mismatch_error(engine._vendor_files(), before_count))
+        self.assertIn("Fixed vendor manifest mismatch; refusing import", message)
+        self.assertIn("pkg/__pycache__/a.cpython-314.pyc", message)
+
+    def test_symlink_is_still_forbidden(self) -> None:
+        (self.vendor / "link").symlink_to(self.vendor / "b.txt")
+        with self.assertRaisesRegex(RuntimeError, "symbolic links are forbidden"):
+            engine._vendor_files()
+
+
 def load_tests(
     loader: unittest.TestLoader, tests: unittest.TestSuite, pattern: str | None
 ) -> unittest.TestSuite:
     try:
         engine.interpreter_check()
     except RuntimeError:
-        return unittest.TestSuite(
+        suite = unittest.TestSuite(
             isolated_case(name) for name in loader.getTestCaseNames(EngineEntryTests)
         )
+        # Interpreter-independent cases run directly; dropping them here would hide them.
+        suite.addTests(loader.loadTestsFromTestCase(VendorFinderMetadataTests))
+        return suite
     return tests
 
 

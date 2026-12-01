@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import sqlite3
+import time
 import stat
 import sys
 import tempfile
@@ -21,13 +22,15 @@ import unicodedata
 import uuid
 from collections.abc import Callable
 from contextlib import closing
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, cast
+from urllib.parse import quote
 
 Record = dict[str, Any]
 Model = Callable[[str], str]
-_LOCAL = datetime.now().astimezone().tzinfo
+# BRAIN-018: use fixed CST offset so date boundaries are stable regardless of server timezone.
+_CST = timezone(timedelta(hours=8))
 MAX_TEXT = 1200
 
 
@@ -38,7 +41,7 @@ def self_evaluate() -> dict[str, Any]:
         "domain": "daily evidence reflection grounded lesson retrieval",
         "current_version": "Read-only daily source collection with bounded model prompts, strict evidence-ID validation and deduplicated SQLite lessons",
         "known_limitations": [
-            "Each date is cached once; invalid or interrupted attempts have no automatic retry even if source evidence changes.",
+            "Each date is reflected once; a failed model call is retried `_RETRY_ATTEMPTS` times, then cached as invalid.",
             "Prompt sampling and text truncation can omit events; evidence IDs validate references, not the truth of model conclusions.",
             "Lesson deduplication uses normalized trigger/action text and retrieval uses casefolded substring matching, not semantic search.",
         ],
@@ -60,14 +63,15 @@ def _day(value: str) -> date:
 
 def _when(value: object) -> date | None:
     if isinstance(value, (int, float)) and not isinstance(value, bool):
-        return datetime.fromtimestamp(float(value), _LOCAL).date()
+        return datetime.fromtimestamp(float(value), _CST).date()
     if isinstance(value, str):
         text = value.strip().replace("Z", "+00:00")
         try:
             parsed = datetime.fromisoformat(text)
             if parsed.tzinfo is None:
+                # Naive strings are assumed to be CST already (daemon writes CST isoformat).
                 return parsed.date()
-            return parsed.astimezone(_LOCAL).date()
+            return parsed.astimezone(_CST).date()
         except ValueError:
             try:
                 return date.fromisoformat(text[:10])
@@ -266,9 +270,12 @@ def _read_memory(
 def _read_optional(
     root: Path, name: str, target: date, events: list[Record], warnings: list[str]
 ) -> list[Record]:
+    """Small auxiliary source (affect.db); mind.db uses _read_mind_entries instead."""
     path = root / name
     db = _safe_db(path)
     if db is None:
+        if path.exists():
+            warnings.append(f"{name} unavailable")
         return []
     with closing(db):
         try:
@@ -283,9 +290,8 @@ def _read_optional(
             if not time_col:
                 warnings.append(f"{name} time column missing")
                 return []
-            rows = db.execute(f'SELECT * FROM "{table}"').fetchall()
             result: list[Record] = []
-            for index, row in enumerate(rows, 1):
+            for index, row in enumerate(db.execute(f'SELECT * FROM "{table}"'), 1):
                 if _when(row[time_col]) != target:
                     continue
                 data = {
@@ -307,13 +313,149 @@ def _read_optional(
             return []
 
 
+# BRAIN-007 follow-up: a whitelist here silently drops any category nobody
+# remembered to add, including ones with real reflection value (action_request
+# is JARVIS deciding what to ask Sir or do; question_generation_intent/failure
+# and daemon_sense_consumed/suspended are part of the same "what happened"
+# story). A blacklist defaults new categories to visible instead, so this is
+# an opt-out of specific known-noisy categories, enumerated by grepping every
+# `*.append("<category>", ...)` / `INSERT INTO entries` call site in
+# packaging/*.py (2026-10-23). Each exclusion below is commented with why it
+# has no standalone narrative value; everything not listed here is included,
+# including categories added after this comment was written.
+MIND_REFLECTION_EXCLUDED_CATEGORIES = (
+    # --- model call/response pipeline (inner_runtime.py): the full prompt
+    # context and raw model text, not a decision or an outcome. By far the
+    # largest share of mind.db's row count (BRAIN-004/005/015).
+    "model_call",
+    "model_response",
+    # model_error is deliberately NOT excluded: it carries error_type/cause_type,
+    # which is exactly "how often / why did the model fail today" for review.
+    # --- context-build pipeline (inner_runtime.py): audits what the model
+    # saw / why a context build was refused, not something that happened to Sir.
+    "context_scan",
+    "context_error",
+    # --- model-output safety/recovery pipeline (inner_runtime.py): internal
+    # sanitization bookkeeping on an already-excluded model_response.
+    "validation_degraded",
+    "validation_error",
+    "ref_normalized",
+    "step_interrupted",
+    "thought_suppressed",
+    # --- curiosity-scheduler internals (curiosity.py): caches and provenance
+    # links with no human-readable content of their own.
+    "recall",  # recall-queue scheduling signal, not a recalled fact
+    "relevance_cache",  # fingerprint->rows cache for belief ranking
+    "belief_origin",  # origin_id->belief_id link table, ids only
+    "belief_score",  # scoring thresholds/weights for a scheduling round
+    # --- outreach reconciliation (inner_runtime.py): delivery-bookkeeping
+    # marker; the decision to reach out is "outreach_intent", kept.
+    "outreach_reconciled",
+    # --- vision_input.py: duplicates the paired "event" (kind=camera) row,
+    # which already carries the same description/question; keeping both would
+    # double-count every camera observation in the digest.
+    "vision_input",
+    # --- daemon_wiring.py sense bookkeeping: pure {event_id, call_id/summary_id}
+    # link rows, like belief_origin. daemon_sense_suspended (reason/error_type/
+    # failures) does say something happened, so it stays visible. The reopen
+    # voucher answers "why is this in the queue again" the same way, as a link
+    # row to the suspended receipt it releases.
+    "daemon_sense_consumed",
+    "daemon_sense_merged",
+    "daemon_sense_reopened",
+    # --- evolution_scheduler.py: a static per-module capability/limitation
+    # snapshot, repeated near-identically on every evaluation cycle; it
+    # describes the module, not the day. Self-evolution *activity*
+    # (evolution_search/review/proposal/.../weekly_completed) is kept.
+    "self_evaluation",
+    # --- self_evolution.py: bare {stage, error_type}, no narrative text;
+    # same reasoning as model_error/context_error above.
+    "evolution_research_error",
+)
+
+
+def _read_mind_entries(
+    root: Path, target: date, events: list[Record], warnings: list[str]
+) -> list[Record]:
+    """Stream the day's narratively-relevant rows straight off the live ledger.
+
+    BRAIN-007: this used to go through the generic snapshot path (_safe_db),
+    which copies mind.db AND its -wal sidecar up to three times before even
+    opening it, then `SELECT * FROM entries` `fetchall()`'d the entire
+    historical table (every category, every day) into memory. mind.db is
+    append-only and already WAL-mode (inner_loop.MindStore sets
+    `PRAGMA journal_mode=WAL`), so a plain read-only connection already sees
+    a consistent snapshot without copying anything, and streaming the cursor
+    (no `.fetchall()`) bounds Python memory to one row at a time. Rows whose
+    category is in MIND_REFLECTION_EXCLUDED_CATEGORIES are skipped at the SQL
+    level (not decoded); every other category -- including ones added after
+    this was written -- is scanned, so a newly introduced narrative category
+    is visible here by default instead of silently dropped.
+    """
+    path = root / "mind.db"
+    if any(part.is_symlink() for part in (path, *path.parents)):
+        if path.exists():
+            warnings.append("mind.db unavailable")
+        return []
+    if not path.is_file():
+        return []
+    info = path.stat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid():
+        warnings.append("mind.db unavailable")
+        return []
+    try:
+        db = sqlite3.connect(
+            "file:" + quote(str(path), safe="/") + "?mode=ro", uri=True, timeout=5
+        )
+    except sqlite3.Error:
+        warnings.append("mind.db unavailable")
+        return []
+    db.row_factory = sqlite3.Row
+    try:
+        try:
+            cols = _columns(db, "entries")
+        except sqlite3.Error:
+            warnings.append("mind.db table missing")
+            return []
+        if not {"id", "category", "created_at", "payload"}.issubset(cols):
+            warnings.append("mind.db columns unavailable")
+            return []
+        result: list[Record] = []
+        marks = ",".join("?" for _ in MIND_REFLECTION_EXCLUDED_CATEGORIES)
+        for row in db.execute(
+            f"SELECT id,created_at,payload FROM entries WHERE category NOT IN ({marks})",
+            MIND_REFLECTION_EXCLUDED_CATEGORIES,
+        ):
+            if _when(row["created_at"]) != target:
+                continue
+            try:
+                payload = json.loads(row["payload"])
+            except (TypeError, ValueError):
+                continue
+            data = payload if isinstance(payload, dict) else {"value": payload}
+            event = _source_event(
+                "thought",
+                row["id"],
+                json.dumps(data, ensure_ascii=False, default=str),
+                data=data,
+            )
+            result.append(event)
+            events.append(event)
+        return result
+    except sqlite3.Error:
+        warnings.append("mind.db read failed")
+        return []
+    finally:
+        db.close()
+
+
 def _task_date(record: Record, path: Path) -> tuple[date | None, str]:
     for key in ("updated_at", "completed_at", "created_at", "finished_at", "failed_at"):
         if key in record:
             value = _when(record[key])
             if value is not None:
                 return value, key
-    return datetime.fromtimestamp(path.stat().st_mtime, _LOCAL).date(), "file_mtime"
+    return datetime.fromtimestamp(path.stat().st_mtime, _CST).date(), "file_mtime"
 
 
 def _read_tasks(
@@ -371,7 +513,7 @@ def collect_day(day: str, data_dir: Path | str) -> Record:
     completed, failed = _read_tasks(root, target, events, warnings)
     corrected = _read_memory(root, target, events, warnings)
     emotions = _read_optional(root, "affect.db", target, events, warnings)
-    thoughts = _read_optional(root, "mind.db", target, events, warnings)
+    thoughts = _read_mind_entries(root, target, events, warnings)
     return {
         "date": day,
         "events": events,
@@ -383,6 +525,41 @@ def collect_day(day: str, data_dir: Path | str) -> Record:
         "thoughts": thoughts,
         "warnings": warnings,
     }
+
+
+def pending_days(data_dir: Path | str, today: str, lookback: int) -> list[str]:
+    """Days inside the lookback window that still need a reflection (oldest first).
+
+    Only days *before* `today` are reported: today is still the nightly block's
+    business (see jarvis_daemon.tick). A day qualifies when it has source events
+    and no `status='completed'` row, so an interrupted/invalid attempt (whose row
+    was written by `reflect()`) is retried rather than silently skipped.
+    """
+    if type(lookback) is not int or lookback < 1:
+        raise ValueError("lookback must be a positive int")
+    root = Path(data_dir)
+    end = _day(today)
+    completed: set[str] = set()
+    path = root / "reflection.db"
+    if path.is_file() and not path.is_symlink():
+        db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        try:
+            if "reflections" in _tables(db):
+                completed = {
+                    str(row[0])
+                    for row in db.execute("SELECT day FROM reflections WHERE status='completed'")
+                }
+        finally:
+            db.close()
+    pending: list[str] = []
+    for offset in range(lookback, 0, -1):
+        day = (end - timedelta(days=offset)).isoformat()
+        if day in completed:
+            continue
+        if not collect_day(day, root)["events"]:
+            continue
+        pending.append(day)
+    return pending
 
 
 def _expected_digest_ids(digest: Record) -> set[str]:
@@ -574,8 +751,26 @@ def _digest_hash(digest: Record) -> str:
     ).hexdigest()
 
 
+# 一天的事件可能有上万条；把它们全部列进 source_digest 会让“摘要”字段重新长成
+# 几十 MB（生产 reflection.db 就是这么涨到 996MB 的）。这里只留哈希 + 有界 id 列表，
+# 超出部分用计数和截断标记表达——哈希仍然能判断原料是否变过。
+MAX_SOURCE_IDS = 500
+
+
+def _bounded_source(digest: Record) -> str:
+    ids = sorted(_expected_digest_ids(digest))
+    payload: Record = {
+        "sha256": _digest_hash(digest),
+        "event_ids": ids[:MAX_SOURCE_IDS],
+        "event_count": len(ids),
+    }
+    if len(ids) > MAX_SOURCE_IDS:
+        payload["event_ids_truncated"] = True
+    return json.dumps(payload, ensure_ascii=False)
+
+
 def _save_lessons(db: sqlite3.Connection, reflection: Record) -> None:
-    now = datetime.now().astimezone().isoformat()
+    now = datetime.now(_CST).isoformat()
     day = str(reflection["date"])
     for lesson in cast(list[Record], reflection["lessons"]):
         normalized = re.sub(
@@ -613,11 +808,22 @@ def _save_lessons(db: sqlite3.Connection, reflection: Record) -> None:
             )
 
 
+#: How many times one day's reflection asks the model before giving up, and how
+#: long to wait between asks. A transient timeout or a single malformed JSON
+#: reply must not cost a whole day's reflection.
+_RETRY_ATTEMPTS = 2
+_RETRY_DELAY_SECONDS = float(os.environ.get("JARVIS_REFLECTION_RETRY_DELAY", "0.5") or 0.5)
+
+
 def reflect(digest: Record, data_dir: Path | str, *, model: Model | None = None) -> Record:
     root = Path(data_dir)
     db = _reflection_db(root)
     try:
-        source = json.dumps({"sha256": _digest_hash(digest), "digest": digest}, ensure_ascii=False)
+        # BRAIN-007: store only the sha256 + referenced event ids, not the full
+        # day's digest (which repeats every selected event's raw payload text).
+        # The hash still detects a changed source; the ids are enough to trace
+        # which evidence this reflection's lessons may cite.
+        source = _bounded_source(digest)
         with db:
             db.execute("BEGIN IMMEDIATE")
             existing = db.execute(
@@ -636,23 +842,37 @@ def reflect(digest: Record, data_dir: Path | str, *, model: Model | None = None)
                     digest["date"],
                     "started",
                     None,
-                    "interrupted or in progress; no automatic retry",
-                    datetime.now().astimezone().isoformat(),
+                    "interrupted or in progress; will retry while unfinished",
+                    datetime.now(_CST).isoformat(),
                     source,
                 ),
             )
+        # One retry before a day's reflection is written off for good: a model
+        # that times out or returns malformed JSON on the first try usually
+        # succeeds on the second, while a bad response stays cached as-is
+        # afterwards (this is not a loop -- the day is still reflected once).
         raw: str | None = None
-        try:
-            if model is None:
-                raise ValueError("model is required")
-            raw = model(_prompt(digest))
-            parsed = validate_reflection(raw, digest)
-        except Exception as exc:
-            error = (
-                "invalid reflection JSON/schema"
-                if isinstance(exc, ValueError)
-                else "model call failed; no automatic retry"
-            )
+        error: str | None = None
+        parsed: Record | None = None
+        for attempt in range(_RETRY_ATTEMPTS):
+            raw = None
+            try:
+                if model is None:
+                    raise ValueError("model is required")
+                raw = model(_prompt(digest))
+                parsed = validate_reflection(raw, digest)
+                error = None
+                break
+            except Exception as exc:
+                error = (
+                    "invalid reflection JSON/schema"
+                    if isinstance(exc, ValueError)
+                    else "model call failed"
+                )
+                if attempt + 1 < _RETRY_ATTEMPTS:
+                    time.sleep(_RETRY_DELAY_SECONDS)
+        if parsed is None or error is not None:
+            error = f"{error} (after {_RETRY_ATTEMPTS} attempt(s))"
             db.execute(
                 "UPDATE reflections SET status='invalid', response=?, error=? WHERE day=?",
                 (raw, error, digest["date"]),

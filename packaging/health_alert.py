@@ -1,4 +1,14 @@
-"""Health anomaly persistence, graph projection, and concise Sir-facing advice."""
+"""Health anomaly persistence and graph projection; no Sir-facing wording here.
+
+README constraint 2 / audit TASK-004: this module never phrases anything for
+Sir. It normalizes alerts, writes health_event graph nodes, appends critical
+alerts to mind.db, and returns structured facts; HealthScheduler turns those
+facts into an Outreach intent and the model authors the actual words at
+dispatch. Audit MEM-005: graph maintenance for a batch of alerts uses
+``KnowledgeGraph.auto_link_nodes`` (bounded, incremental) once per batch,
+never the whole-graph ``auto_link`` snapshot, since this runs on the health
+alert hot path.
+"""
 
 from __future__ import annotations
 
@@ -6,9 +16,16 @@ import json
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 from inner_loop import MindStore
+
+# rts3 medium: the identities live in a dependency-free module so readers (the
+# think scheduler) can import them without importing this module's whole stack.
+# Re-exported under the historical names: this module stays the writer's own
+# statement of where it writes.
+from mind_sources import HEALTH_ALERT_CATEGORY as CATEGORY
+from mind_sources import HEALTH_ALERT_SOURCE as SOURCE
 
 if TYPE_CHECKING:
     from knowledge_graph import KnowledgeGraph
@@ -27,17 +44,23 @@ class HealthAlertManager:
         return {
             "module": "health_alert",
             "domain": "health alert provenance persistence graph projection and reporting",
-            "current_version": "health_event 图谱投影、critical 级 health_alert 入 mind.db 与有界文本报告",
+            "current_version": (
+                "health_event 图谱投影（process_alerts 按批调用有界 auto_link_nodes）、"
+                "critical 级 health_alert 入 mind.db、结构化事实供模型渲染"
+            ),
             "known_limitations": [
                 "仅 critical 告警进入 mind.db；近期查询只查最多 1000 条 health_alert，不能代表所有级别或完整历史",
                 "KG 与 mind 写入不是跨库原子事务；本模块无独立重放去重，重复处理 critical 可能追加重复 mind 记录",
-                "只生成固定模板建议，不读取健康测量、不作医学诊断，也不负责通知送达；上游排队不能算送达",
-                "auto_link 是相关性而非因果推断；缺失/无效时间戳回退为处理时间，不能冒充可靠测量时间",
+                "不生成任何面向 Sir 的措辞（由 HealthScheduler 生成 outreach 意图，模型在投递时现场渲染）；"
+                "不读取健康测量、不作医学诊断，也不负责通知送达；上游排队不能算送达",
+                "auto_link_nodes 只对本批新节点做有界增量连边，是相关性而非因果推断；"
+                "跨批次的历史候选留给低频全图 auto_link 维护；缺失/无效时间戳回退为处理时间，不能冒充可靠测量时间",
             ],
             "improvement_directions": [
                 "增加跨库失败恢复与稳定告警 ID 去重协议，区分投影完成、排队和真实投递回执",
                 "为全部告警级别建立可分页历史查询并保留原始时间戳质量标记",
-                "让报告保留阈值来源、非诊断性与缺测边界，而非用通用建议替代具体风险复核",
+                "让 report_facts 的结构化字段持续覆盖阈值来源、非诊断性与缺测边界，"
+                "供模型渲染时有据可依，而不是退回通用建议文本",
             ],
             "last_evaluated_at": datetime.now(UTC).isoformat(),
         }
@@ -56,7 +79,6 @@ class HealthAlertManager:
     def _normalize(cls, alert: Any) -> dict[str, Any]:
         if not isinstance(alert, Mapping) and not hasattr(alert, "__dict__"):
             raise ValueError("Health alert must be a mapping or record object")
-        raw: dict[str, Any] = dict(alert) if isinstance(alert, Mapping) else dict(vars(alert))
         observed = cls._field(alert, "observed_at", "timestamp", "created_at")
         if isinstance(observed, datetime):
             observed = observed.isoformat()
@@ -70,17 +92,15 @@ class HealthAlertManager:
         except (ValueError, OverflowError):
             observed = datetime.now(UTC).isoformat()
         severity = str(cls._field(alert, "severity", "level", default="warning")).lower()
-        metric = str(cls._field(alert, "metric", "kind", "category", default="健康指标"))[:200]
+        metric = str(
+            cls._field(alert, "metric", "kind", "category", default="unspecified_metric")
+        )[:200]
         message = str(
-            cls._field(alert, "message", "description", "summary", default="检测到健康指标异常")
+            cls._field(alert, "message", "description", "summary", default="health_alert")
         )[:2000]
         identity = cls._field(alert, "id", "alert_id", "event_id")
         if not isinstance(identity, str) or not identity.strip():
             identity = None
-        evidence_ids: list[str] = []
-        raw_evidence: Any = cls._field(alert, "evidence_ids", default=[])
-        if isinstance(raw_evidence, list):
-            evidence_ids = cast(list[str], [ref for ref in raw_evidence if isinstance(ref, str)])
         data = {
             "severity": severity,
             "metric": metric,
@@ -106,26 +126,17 @@ class HealthAlertManager:
         data["id"] = identity
         return data
 
-    @staticmethod
-    def _advice(alert: Mapping[str, Any]) -> str:
-        metric_labels = {
-            "heart_rate": "心率",
-            "resting_heart_rate": "静息心率",
-            "heart_rate_variability": "心率变异性",
-            "oxygen_saturation": "血氧",
-            "steps": "步数",
-            "sleep": "睡眠",
-            "respiratory_rate": "呼吸频率",
-        }
-        metric = metric_labels.get(alert["metric"], alert["metric"])
-        if alert["severity"] == "critical":
-            return f"Sir，{metric}出现明显异常；先暂停剧烈活动并留意身体反应，记录复测结果。"
-        if alert["severity"] in {"high", "warning", "moderate"}:
-            return f"Sir，{metric}有偏离；今天留意休息、补水，并观察后续读数是否持续偏离。"
-        return f"Sir，{metric}有轻微变化；保持日常节奏，留意接下来几次测量的趋势。"
-
     def process_alerts(self, alerts: list[Any]) -> list[str]:
-        advice: list[str] = []
+        """Project a batch into the graph; return the projected node IDs.
+
+        No words for Sir are produced here (README constraint 2, audit
+        TASK-004): wording is authored by the model from the scheduler's
+        structured outreach intent. Graph linking is incremental for this
+        batch's nodes only (audit MEM-005): one bounded
+        ``auto_link_nodes`` call covering the whole batch, never a
+        whole-graph ``auto_link`` snapshot on the alert hot path.
+        """
+        node_ids: list[str] = []
         for alert in alerts:
             item = self._normalize(alert)
             identity = item["id"] or f"{item['metric']}:{item['observed_at']}:{item['severity']}"
@@ -134,30 +145,34 @@ class HealthAlertManager:
                 not isinstance(ref, str) for ref in evidence_ids
             ):
                 evidence_ids = []
-            self.knowledge_graph.add_node(
-                "health_event",
-                "health",
-                item["metric"],
-                item["message"],
-                1.0 if item["severity"] == "critical" else 0.7,
-                str(item["source"]),
-                evidence_ids,
-                origin_table="health_alerts",
-                origin_id=identity,
-                metadata={
-                    key: value for key, value in item.items() if key not in {"id", "evidence_ids"}
-                },
+            node_ids.append(
+                self.knowledge_graph.add_node(
+                    "health_event",
+                    "health",
+                    item["metric"],
+                    item["message"],
+                    1.0 if item["severity"] == "critical" else 0.7,
+                    str(item["source"]),
+                    evidence_ids,
+                    origin_table="health_alerts",
+                    origin_id=identity,
+                    metadata={
+                        key: value
+                        for key, value in item.items()
+                        if key not in {"id", "evidence_ids"}
+                    },
+                )
             )
             if item["severity"] == "critical":
                 self.mind.append(
-                    "health_alert",
+                    CATEGORY,
                     {key: value for key, value in item.items() if key != "id"},
-                    source="health_alert_manager",
+                    source=SOURCE,
                     refs=evidence_ids,
                 )
-            advice.append(self._advice(item))
-        self.knowledge_graph.auto_link()
-        return advice
+        if node_ids:
+            self.knowledge_graph.auto_link_nodes(node_ids)
+        return node_ids
 
     def get_recent_alerts(self, days: int = 7) -> list[dict[str, Any]]:
         if type(days) is not int or days < 0:
@@ -183,22 +198,30 @@ class HealthAlertManager:
                 continue
         return result
 
-    def generate_health_report(self, analyzer_summary: dict[str, Any], alerts: list[Any]) -> str:
-        status = analyzer_summary.get("summary", analyzer_summary.get("status", "暂无明显变化"))
-        if not isinstance(status, str):
-            status = "健康数据已更新"
+    def report_facts(self, analyzer_summary: dict[str, Any], alerts: list[Any]) -> dict[str, Any]:
+        """Structured daily-report facts for the model author; never a sentence.
+
+        README constraint 2 / audit TASK-004: this replaces the former
+        template-generated report sentence. HealthScheduler folds this into
+        an outreach intent; the model renders the actual words at dispatch.
+        """
+        status = analyzer_summary.get("summary", analyzer_summary.get("status"))
         normalized = [self._normalize(alert) for alert in alerts]
-        critical = [item["metric"] for item in normalized if item["severity"] == "critical"]
-        notable = [
-            item["metric"]
-            for item in normalized
-            if item["severity"] in {"high", "warning", "moderate"}
-        ]
-        overview = f"Sir，你当前的健康概况：{status[:70]}。"
-        caution = "注意事项：" + (
-            "需留意" + "、".join(dict.fromkeys(critical + notable)) + "的读数变化。"
-            if critical or notable
-            else "目前没有记录到明显异常。"
-        )
-        suggestion = "具体建议：今天保持规律休息与补水，并结合后续测量观察趋势。"
-        return (overview + caution + suggestion)[:200]
+        return {
+            "analyzer_status": status[:200] if isinstance(status, str) else None,
+            "critical_metrics": list(
+                dict.fromkeys(
+                    item["metric"] for item in normalized if item["severity"] == "critical"
+                )
+            ),
+            "notable_metrics": list(
+                dict.fromkeys(
+                    item["metric"]
+                    for item in normalized
+                    if item["severity"] in {"high", "warning", "moderate"}
+                )
+            ),
+            "alert_count": len(normalized),
+            "non_diagnostic": True,
+        }
+

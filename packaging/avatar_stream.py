@@ -16,6 +16,7 @@ import threading
 import time
 from collections.abc import Callable
 from contextlib import closing
+from datetime import UTC
 from pathlib import Path
 from typing import Any
 
@@ -199,7 +200,7 @@ class AvatarSource:
 
 def self_evaluate() -> dict[str, Any]:
     """Exercise only an ephemeral callback; never call frame/read product files."""
-    from datetime import datetime, timezone
+    from datetime import datetime
 
     source = AvatarSource(Path(__file__).parent, clock=lambda: 0.0)
     source.on_audio_level("assistant", 2.0)
@@ -224,7 +225,7 @@ def self_evaluate() -> dict[str, Any]:
         "improvement_directions": [
             "Verify source freshness and playback callback wiring in isolated integration tests."
         ],
-        "last_evaluated_at": datetime.now(timezone.utc).isoformat(),
+        "last_evaluated_at": datetime.now(UTC).isoformat(),
         "runtime_verified": False,
         "scope": "in-memory audio callback validation only",
         "limits": {

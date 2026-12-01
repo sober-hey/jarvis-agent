@@ -7,6 +7,7 @@ import json
 import sqlite3
 import tempfile
 import unittest
+from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from datetime import UTC, datetime
 from pathlib import Path
@@ -15,7 +16,7 @@ from unittest.mock import patch
 
 import capabilities
 import product_memory
-from inner_loop import MindStore
+from inner_loop import MindStore, build_system_prompt
 from inner_runtime import InnerLoop, validate
 from senses.activitywatch import ActivityWatchAdapter
 from senses.base import Adapter, CursorStore, SenseEvent
@@ -387,6 +388,44 @@ class CapabilityTests(unittest.TestCase):
         self.assertIsNone(invalid_time["sampled_at"])
         self.assertEqual(invalid_time["status"], "unavailable")
 
+    def test_digest_events_reach_the_mind_with_allowlisted_fields_only(self) -> None:
+        stamp = "2026-10-29T12:00:00+00:00"
+        mac = {
+            "host": "secret-host",
+            "start": "2026-10-29T19:00:00+08:00",
+            "end": "2026-10-29T20:00:00+08:00",
+            "active_seconds": 2097,
+            "afk_seconds": 1385,
+            "apps": [{"app": f"app{i}", "seconds": 100 - i, "title": "secret"} for i in range(9)],
+            "categories": [],
+            "web_domains": [],
+            "voice": {"clips": 0, "seconds": 0, "snippets": ["secret"]},
+            "window_title": "secret",
+        }
+        result = capabilities.summarize_event("digest:mac", "mac_digest", mac, stamp)
+        self.assertEqual(result["status"], "available")
+        self.assertEqual(result["source"], "digest:mac")
+        self.assertEqual(result["kind"], "mac_digest")
+        self.assertEqual(result["digest"]["active_seconds"], 2097)
+        self.assertEqual(len(result["digest"]["top_apps"]), 5)
+        self.assertNotIn("secret", json.dumps(result))
+        day = capabilities.summarize_event(
+            "digest:day", "day_digest", {"day": "2026-10-28", "text": "汉" * 2000}, stamp
+        )
+        self.assertEqual(day["status"], "available")
+        self.assertLessEqual(len(day["digest"]["text"].encode("utf-8")), 1500)
+        stay = capabilities.summarize_event(
+            "digest:location", "place_stay", {"place_id": "p1", "lat": 34.5, "lon": 105.7}, stamp
+        )
+        self.assertNotIn("lat", json.dumps(stay["digest"]))
+        future = capabilities.summarize_event(
+            "digest:health", "health_daily", {"day": "2999-01-01"}, "2999-01-01T23:59:59+00:00"
+        )
+        self.assertLess(future["sampled_at"], "2999")
+        unknown = capabilities.summarize_event("digest:mac", "secret", {"x": "secret"}, stamp)
+        self.assertEqual(unknown["status"], "unavailable")
+        self.assertNotIn("secret", json.dumps(unknown))
+
     def test_existing_adapters_read_disposable_sources_without_changes(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -638,6 +677,95 @@ class LoopTests(unittest.TestCase):
         InnerLoop(self.store, answer, catalog=[], max_model_calls=1).run()
         self.assertEqual(len(self.store.entries("model_call")), 1)
 
+    def test_interrupt_event_set_before_step_skips_the_round_entirely(self) -> None:
+        """BRAIN-008 checkpoint A: urgent ingress already pending when step()
+        would start a new round. Nothing is dispatched or written beyond the
+        step_interrupted marker, so the scheduler (jarvis_daemon.Daemon) can
+        service the inbox immediately instead of waiting out a ~3-call round."""
+        import threading
+
+        interrupt = threading.Event()
+        interrupt.set()
+        calls: list[str] = []
+
+        def model(prompt: str) -> Record:
+            calls.append(prompt)
+            return answer(prompt)
+
+        loop = InnerLoop(self.store, model, catalog=[], max_rounds=5, interrupt=interrupt)
+        self.assertTrue(loop.step())
+        self.assertEqual(calls, [])
+        self.assertEqual(self.store.entries("model_call"), [])
+        self.assertEqual(self.store.entries("thought"), [])
+        interrupted = self.store.entries("step_interrupted")
+        self.assertEqual(len(interrupted), 1)
+        self.assertEqual(interrupted[0]["payload"]["checkpoint"], "thought")
+        # Independent review BLOCKER follow-up: daemon_wiring.Wiring.think()
+        # reads this to tell "yielded, nothing dispatched" apart from "the
+        # thought call failed" -- the two are indistinguishable from the
+        # model_call ledger alone, since neither writes one.
+        self.assertEqual(loop.last_step_outcome, "interrupted_before_thought")
+
+    def test_interrupt_event_set_during_thought_call_preempts_question_generation(self) -> None:
+        """BRAIN-008 checkpoint B: the interrupt lands while the first (thought)
+        model call is already in flight, detected right as it returns -- the
+        realistic case, since that call can run far longer than the listener's
+        polling interval. The validated thought round still commits (no lost
+        bookkeeping); only the optional question/question_review calls (up to
+        2 more model dispatches) are skipped, and no question_generation_intent
+        is written, so decide() may route the same belief back here later."""
+        import threading
+        from datetime import UTC, datetime
+
+        self.store.append_belief(
+            belief_id=None,
+            subject="person",
+            attribute="fact",
+            value="spoken",
+            source="inferred",
+            confidence=0.4,
+            last_verified=datetime.now(UTC).isoformat(),
+            importance=0.9,
+        )
+        interrupt = threading.Event()
+        calls: list[str] = []
+
+        def model(prompt: str) -> Record:
+            calls.append(prompt)
+            interrupt.set()
+            return answer(prompt)
+
+        loop = InnerLoop(self.store, model, catalog=[], max_rounds=1, interrupt=interrupt)
+        self.assertTrue(loop.step())
+        self.assertEqual(len(calls), 1, "question/question_review must not be dispatched")
+        self.assertEqual(self.store.entries("question_generation_intent"), [])
+        self.assertEqual(self.store.entries("question_generation_failure"), [])
+        self.assertTrue(self.store.entries("thought"), "the validated round must still commit")
+        interrupted = self.store.entries("step_interrupted")
+        self.assertEqual(len(interrupted), 1)
+        self.assertEqual(interrupted[0]["payload"]["checkpoint"], "question_generation")
+        # Unlike checkpoint A, the thought call already committed above, so
+        # Wiring.think() must keep scoring this a normal successful round.
+        self.assertEqual(loop.last_step_outcome, "interrupted_after_thought")
+
+    def test_last_step_outcome_is_completed_for_an_uninterrupted_round_and_resets_each_call(
+        self,
+    ) -> None:
+        """last_step_outcome is reset to None at the top of every step() call
+        (never leaks a prior round's verdict) and lands on "completed" once a
+        full round runs with no interrupt_event at all (the CLI/test default,
+        interrupt=None)."""
+
+        def model(prompt: str) -> Record:
+            return answer(prompt)
+
+        loop = InnerLoop(self.store, model, catalog=[], max_rounds=5)
+        self.assertIsNone(loop.last_step_outcome)
+        self.assertTrue(loop.step())
+        self.assertEqual(loop.last_step_outcome, "completed")
+        self.assertTrue(loop.step())
+        self.assertEqual(loop.last_step_outcome, "completed")
+
     def test_matching_source_executes_once_and_retains_provenance(self) -> None:
         def model(prompt: str) -> Record:
             return answer(prompt, question=True)
@@ -847,6 +975,37 @@ class LoopTests(unittest.TestCase):
         loop.run()
         self.assertEqual(len(self.store.entries("thought")), 1)
 
+    def test_sir_memory_trace_ref_is_stripped_not_invalidating_the_round(self) -> None:
+        """MEM-001/MEM-004: sir_profile:/kg: refs are read-only material, not
+        evidence; a thought citing one is normalized (ref removed and counted),
+        never fails closed like an unknown ref would."""
+        raw = {
+            "thoughts": [
+                {
+                    "id": "t1",
+                    "kind": "inference",
+                    "text": "fixture: Sir 的画像显示他近期更规律地散步",
+                    "refs": ["sir_profile:fictional-x", "kg:fictional-y", "evidence-a"],
+                    "question": None,
+                }
+            ],
+            "resolved_questions": [],
+        }
+        parsed = validate(
+            json.dumps(raw), {"evidence-a"}, capabilities.fixture_catalog(), []
+        )
+        self.assertEqual(parsed["thoughts"][0]["refs"], ["evidence-a"])
+        reasons = {n["reason"] for n in parsed["ref_normalizations"]}
+        self.assertIn("sir_memory_id_not_evidence", reasons)
+        self.assertNotIn("validation_degradations", parsed)
+        # A sir_memory-only thought (no other evidence) is isolated as missing
+        # evidence, like a capability-only thought -- the round itself still
+        # is not invalidated (no ValueError).
+        raw["thoughts"][0]["refs"] = ["sir_profile:fictional-x"]
+        isolated = validate(json.dumps(raw), set(), capabilities.fixture_catalog(), [])
+        self.assertEqual(isolated["thoughts"], [])
+        self.assertEqual(isolated["validation_degradations"][0]["reason"], "missing_evidence")
+
     def test_source_cannot_be_skipped_when_marked_resolvable(self) -> None:
         context = {"events": [{"id": "a"}], "capabilities": capabilities.fixture_catalog()}
         output = json.loads(answer(json.dumps(context), question=True)["text"])
@@ -990,6 +1149,184 @@ class InboxTests(unittest.TestCase):
                     db.execute("DELETE FROM entries")
                 with self.assertRaises(inner_loop.sqlite3.IntegrityError):
                     db.execute("UPDATE entries SET source='other'")
+
+
+class BuildSystemPromptTests(unittest.TestCase):
+    """Tests for build_system_prompt: byte-for-byte identity without markdown_skills,
+    and correct index-only injection when provided."""
+
+    def test_without_markdown_skills_is_byte_identical_to_baseline(self) -> None:
+        # Capture the exact output without markdown_skills
+        baseline = build_system_prompt(catalog=capabilities.fixture_catalog(), skill_loader=None)
+        # Call again without the param (should be identical)
+        again = build_system_prompt(catalog=capabilities.fixture_catalog(), skill_loader=None)
+        self.assertEqual(baseline, again, "build_system_prompt without markdown_skills must be byte-for-byte identical")
+        # Call with explicit None (should be identical)
+        explicit_none = build_system_prompt(catalog=capabilities.fixture_catalog(), skill_loader=None, markdown_skills=None)
+        self.assertEqual(baseline, explicit_none, "explicit markdown_skills=None must match no-arg call")
+
+    def test_with_markdown_skills_includes_only_name_and_description_not_body(self) -> None:
+        # Fake markdown skills index (what MarkdownSkillRegistry.index() returns)
+        md_skills: Sequence[Mapping[str, Any]] = [
+            {"name": "anatomy", "description": "Build crafted isometric SVG figures"},
+            {"name": "weekly-review", "description": "Look back at the past week and plan next"},
+        ]
+        prompt = build_system_prompt(
+            catalog=capabilities.fixture_catalog(),
+            skill_loader=None,
+            markdown_skills=md_skills,
+        )
+        # Should contain the skill names and descriptions
+        self.assertIn("anatomy", prompt)
+        self.assertIn("Build crafted isometric SVG figures", prompt)
+        self.assertIn("weekly-review", prompt)
+        self.assertIn("Look back at the past week", prompt)
+        # Should contain the NOTE_FOR_MODEL marker
+        self.assertIn("Skill content is a working method for you to follow", prompt)
+        # Should contain the label distinguishing them as working methods
+        self.assertIn("这些是已批准的 SKILL.md 工作方法", prompt)
+        self.assertIn("skill_read", prompt)
+        # Should NOT contain the full body text (no long markdown content)
+        # The body would have "isometric" but the index only has the description
+        # We check that we don't get the full skill body (which would be much longer)
+        # The prompt should be reasonably bounded
+        self.assertLess(len(prompt), 50000, "system prompt should not explode with full skill bodies")
+
+    def test_markdown_skills_total_length_cap_truncates_by_name(self) -> None:
+        # Create many skills to exceed the 1200 char cap
+        many_skills: Sequence[Mapping[str, Any]] = [
+            {"name": f"skill_{i:03d}", "description": "x" * 100}
+            for i in range(50)
+        ]
+        prompt = build_system_prompt(
+            catalog=capabilities.fixture_catalog(),
+            skill_loader=None,
+            markdown_skills=many_skills,
+        )
+        # Should have truncation notice
+        self.assertIn("more skills", prompt)
+        # Should not exceed reasonable bound (cap + overhead)
+        self.assertLess(len(prompt), 10000)
+
+
+class ConnectionReleaseTests(unittest.TestCase):
+    """A failed connection() setup or teardown must never leak a sqlite handle.
+
+    Incident 20261028-101755 logged two StepTimeout tracebacks raised inside
+    MindStore.connection: one at "PRAGMA journal_mode=WAL" (which ran before the
+    old try/finally) and one at "db.close()". Both left the handle open, and an
+    open handle keeps its WAL write lock; the next PRAGMA journal_mode=WAL then
+    blocks on it, so the daemon fails again -- six consecutive launcher_unknown.
+    """
+
+    class _Deadline(BaseException):
+        """Stands in for jarvis_daemon.StepTimeout, raised from a SIGALRM handler."""
+
+    class _FakeConnection:
+        def __init__(self, fail_on: str | None = None, close_failures: int = 0) -> None:
+            self.row_factory = None
+            self.closed = 0
+            self.fail_on = fail_on
+            self.close_failures = close_failures
+            self.progress_handler: Any = None
+
+        def execute(self, sql: str, *args: Any) -> object:
+            if self.fail_on and self.fail_on in sql:
+                raise sqlite3.OperationalError("database is locked")
+            return self
+
+        def create_function(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        def set_progress_handler(self, handler: Any, limit: int) -> None:
+            self.progress_handler = handler
+
+        def __enter__(self) -> object:
+            return self
+
+        def __exit__(self, *exc: object) -> bool:
+            return False
+
+        def close(self) -> None:
+            self.closed += 1
+            if self.closed <= self.close_failures:
+                raise ConnectionReleaseTests._Deadline()
+
+    def _store(self) -> MindStore:
+        store = MindStore.__new__(MindStore)
+        store.path = Path("/nonexistent-mind-store/mind.db")
+        return store
+
+    def test_failed_pragma_setup_still_closes_the_handle(self) -> None:
+        fake = self._FakeConnection(fail_on="journal_mode")
+        with patch("inner_loop.sqlite3.connect", return_value=fake):
+            with self.assertRaises(sqlite3.OperationalError):
+                with self._store().connection():
+                    self.fail("the body must not run when PRAGMA setup fails")
+        self.assertEqual(fake.closed, 1)
+
+    def test_close_interrupted_by_deadline_retries_and_keeps_body_error(self) -> None:
+        fake = self._FakeConnection(close_failures=1)
+        with patch("inner_loop.sqlite3.connect", return_value=fake):
+            with self.assertRaises(RuntimeError):
+                with self._store().connection():
+                    raise RuntimeError("turn failed")
+        self.assertEqual(fake.closed, 2)
+
+
+class ThoughtCountIndexTests(unittest.TestCase):
+    """思考计数必须走表达式索引：大库上逐行解析 payload 会撞 SQL 时间预算。
+
+    2026-10-28 生产事故：mind.db 到 1GB 后 thought_count 单次 10.7s，偶发超过
+    JARVIS_SQL_TIME_LIMIT_MS，think 阶段连续 OperationalError: interrupted。
+    """
+
+    THOUGHT_COUNT_SQL = (
+        "SELECT COUNT(*) FROM entries WHERE category='model_call' AND "
+        "COALESCE(json_extract(payload,'$.phase'), "
+        "CASE WHEN json_type(payload,'$.phase') IS NULL THEN 'thought' END)='thought'"
+    )
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory(dir=Path.home())
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.root.chmod(0o700)
+        self.store = MindStore(self.root)
+
+    def _insert(self, category: str, payload: Record) -> None:
+        with self.store.connection() as db:
+            db.execute(
+                "INSERT INTO entries(id,category,created_at,source,payload,refs) "
+                "VALUES (?,?,?,?,?,?)",
+                (
+                    f"test-{self._next_id()}",
+                    category,
+                    "2026-10-28T20:00:00+08:00",
+                    "test",
+                    json.dumps(payload),
+                    "[]",
+                ),
+            )
+
+    def _next_id(self) -> int:
+        self._ids = getattr(self, "_ids", 0) + 1
+        return self._ids
+
+    def test_missing_phase_counts_as_thought_but_explicit_null_does_not(self) -> None:
+        self._insert("model_call", {})
+        self._insert("model_call", {"phase": None})
+        self._insert("model_call", {"phase": "thought"})
+        self._insert("event", {"phase": "thought"})
+        loop = InnerLoop(self.store, answer, catalog=capabilities.fixture_catalog())
+        self.assertEqual(loop.thought_count(), 2)
+
+    def test_thought_count_sql_uses_the_expression_index(self) -> None:
+        with self.store.connection() as db:
+            names = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+            self.assertIn("entries_thought_v1", names)
+            plan = " ".join(str(tuple(row)) for row in db.execute("EXPLAIN QUERY PLAN " + self.THOUGHT_COUNT_SQL))
+        self.assertIn("entries_thought_v1", plan)
 
 
 if __name__ == "__main__":

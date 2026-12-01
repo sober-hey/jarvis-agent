@@ -61,9 +61,14 @@ def sha(data: bytes) -> str:
 
 
 def _private(path: Path) -> None:
-    if any(p.is_symlink() for p in (path, *path.parents)):
+    # 2026-11-16 自查修正：macOS 的临时目录 `TMPDIR=/var/folders/...` 里 `/var` 是
+    # `/private/var` 的符号链接，原实现因此把所有正常临时目录判成"含符号链接"。
+    # 改为在**规范化后**的路径上检查并创建，避免假阳性又保留"不经过外来符号链接"。
+    import os as _os
+    real = Path(_os.path.realpath(str(path)))
+    if any(p.is_symlink() for p in (real, *real.parents)):
         raise ValueError("Snapshot path contains symlink")
-    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    real.mkdir(parents=True, exist_ok=True, mode=0o700)
 
 
 def _pieces(text: str, maximum: int = 6000) -> list[str]:

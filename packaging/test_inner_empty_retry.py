@@ -6,9 +6,8 @@ import json
 from typing import Any
 from unittest.mock import Mock
 
-import pytest
-
 import chat_entry as chat
+import pytest
 from inner_runtime import validate
 
 

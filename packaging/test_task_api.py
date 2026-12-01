@@ -12,11 +12,12 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).parent))
 import product_config as config
 import task_api as task
+from evidence_support import private_scratch_base
 
 
 class TaskTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory(prefix="jarvis-task-", dir="/Users/sober")
+        self.tmp = tempfile.TemporaryDirectory(prefix="jarvis-task-", dir=private_scratch_base())
         self.addCleanup(self.tmp.cleanup)
         self.parent = Path(self.tmp.name)
         self.root = self.parent / "data"

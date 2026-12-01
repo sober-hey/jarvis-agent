@@ -1,0 +1,2531 @@
+#!/usr/bin/python3.11 -I
+"""jarvis-root-broker：root 侧代理，替 JARVIS（jarvis 用户）执行任意 argv。
+
+背景：jarvis-daemon 以 ``NoNewPrivileges=yes`` 运行，sudo 在它里面必然失败。
+本代理是唯一提权通道：
+  - jarvis 往 /run/jarvis-root-exec/queue/ 放请求 <32hex>.json（root:jarvis 1770）
+  - systemd .path 单元发现文件 → 以 root 跑本程序 → 逐条严格校验 → 风险分级
+  - 风险分级是**白名单**：只有明确列出的只读命令配只读参数才算 low（可证明只读），
+    其余一律 high。参数里像路径的片段先 realpath 再匹配，符号链接指向 /etc/shadow
+    这类受保护位置会被看穿。
+  - high 时：先同步跑 /opt/jarvis/scripts/backup_server.sh（真上传百度网盘并核对
+    远端片数/大小），再把交接文档 HANDOFF-<id>.md 上传到同一备份目录并核对；
+    两者都成功才执行请求里的命令。任一失败只回执原因，不执行。
+  - low（可证明只读）直接以 root 执行（无 shell，argv 原样 exec）。
+  - 所有请求与结果追加写 /var/log/jarvis-root-broker.jsonl（0600，密钥脱敏）。
+  - 结果原子写到 /run/jarvis-root-exec/results/<id>.json（root:jarvis 0640）。
+
+请求 ``root_exec_req/1``::
+
+    {"schema":"root_exec_req/1","id":"<32hex>","job_id":"k0t-...",
+     "argv":["systemctl","restart","nginx"],"reason":"...",
+     "timeout_s":120.0,"handoff":"可选 markdown"}
+
+结果 ``root_exec_res/1``::
+
+    {"schema":"root_exec_res/1","id":"...","ok":true,"executed":true,"rc":0,
+     "stdout":"...","stderr":"...","duration_s":0.4,"risk":{...},
+     "backup":{...}|null,"handoff":{...}|null}
+
+本文件由仓库 scripts/jarvis-root-broker 部署到 /usr/local/libexec（root:root 0755）。
+"""
+
+from __future__ import annotations
+
+import fcntl
+import grp
+import json
+import os
+import posixpath
+import pwd
+import re
+import shutil
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+REQ_SCHEMA = "root_exec_req/1"
+RES_SCHEMA = "root_exec_res/1"
+ID_RE = re.compile(r"^[0-9a-f]{32}$")
+JOB_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{7,63}$")
+
+DEFAULT_QUEUE = "/run/jarvis-root-exec/queue"
+DEFAULT_RESULTS = "/run/jarvis-root-exec/results"
+DEFAULT_LOCK = "/run/jarvis-root-exec/broker.lock"
+DEFAULT_AUDIT = "/var/log/jarvis-root-broker.jsonl"
+DEFAULT_BACKUP = "/opt/jarvis/scripts/backup_server.sh"
+DEFAULT_BAIDU_PYTHON = "/opt/jarvis/.venv/bin/python3"
+DEFAULT_BAIDU_CLIENT = "/opt/jarvis/scripts/baidu_client.py"
+DEFAULT_BAIDU_HOME = "/etc/jarvis/baidu"
+DEFAULT_OWNER = "jarvis"
+DEFAULT_REPO = "/opt/jarvis"
+DEFAULT_WORK_DIR = "/var/tmp"
+
+MAX_REQUEST_BYTES = 512 * 1024
+MAX_ARGV = 64
+MAX_ARG_CHARS = 4096
+MAX_REASON_CHARS = 2000
+MAX_HANDOFF_CHARS = 16000
+MIN_COMMAND_TIMEOUT_S = 1.0
+MAX_COMMAND_TIMEOUT_S = 1800.0
+DEFAULT_COMMAND_TIMEOUT_S = 120.0
+STREAM_CAP = 8192
+KEEP_RESULTS = 200
+
+REQUEST_KEYS = frozenset({"schema", "id", "job_id", "argv", "reason", "timeout_s", "handoff"})
+
+# ---------------------------------------------------------------------------
+# 风险分级：只读白名单 + 真实路径
+# ---------------------------------------------------------------------------
+# 判定原则（红队第 1/2 轮 verdict=fail 后从黑名单改成白名单，第 3 轮后把“参数黑名单”
+# 也改成“参数正向白名单”）：
+#   1. 只有“明确列出的只读命令 + 该命令登记过的选项”才允许 low（READ_ONLY_SPECS）。
+#      黑名单永远会漏：awk 的 system()、sed 的 e 命令、tar --to-command、vim -c、
+#      git -c core.pager、make、ssh -o ProxyCommand、curl -o、tee、install……
+#   2. 命令级黑名单一样会漏：journalctl --cursor-file 写任意文件、hostname -F/tmp/x
+#      用 getopt 拼接绕过、dnf list --refresh 刷写 root 缓存。所以每个命令的选项也在
+#      正向登记表里：没登记的选项 = high。
+#   3. 其余一律 high：先备份 + 交接文档，成功后才执行。
+#   4. 参数里像路径的片段先 realpath 再匹配（符号链接、父目录链接都解析；目标不
+#      存在时解析到最近存在的父目录）：/tmp/x -> /etc/shadow 必须看到 /etc/shadow。
+#      写类命令的目标本身是符号链接时另记一条命中。
+#   5. 残余 TOCTOU：分级到执行之间链接仍可能被换掉，因此所有写类命令都走 high
+#      （备份后才执行），残余风险只影响“备份描述的是哪条真实路径”。见
+#      docs/k0/root_exec.md §9。
+# 没有 shell，所以不存在重定向解析问题。
+#
+# 路径按子串匹配（argv 里出现的任何 token 及 =/, 切开的片段）；命令按 basename 匹配。
+PATH_RULES: tuple[tuple[str, str, str], ...] = (
+    ("code", "/opt/jarvis", "JARVIS 代码树"),
+    ("config", "/etc/systemd", "systemd 单元"),
+    ("config", "/usr/lib/systemd/system", "systemd 单元"),
+    ("config", "/lib/systemd/system", "systemd 单元"),
+    ("config", "/etc/jarvis", "JARVIS 配置/凭据目录"),
+    ("config", "/etc/nginx", "nginx 配置"),
+    ("config", "/usr/local/libexec", "root 侧 helper"),
+    ("data", "/var/lib/jarvis", "JARVIS 数据/数据库"),
+    ("boot", "/boot", "引导分区"),
+    ("boot", "/etc/default/grub", "GRUB 默认配置"),
+    ("boot", "/etc/grub.d", "GRUB 生成脚本"),
+    ("boot", "/etc/fstab", "文件系统挂载表"),
+    ("boot", "/etc/crypttab", "加密卷挂载表"),
+    ("kernel", "/proc/sys", "内核参数"),
+    ("kernel", "/sys/", "sysfs"),
+    ("privilege", "/etc/sudoers", "sudo 策略"),
+    ("privilege", "/etc/passwd", "用户库"),
+    ("privilege", "/etc/group", "用户组库"),
+    ("privilege", "/etc/shadow", "口令库"),
+    ("privilege", "/etc/gshadow", "组口令库"),
+    ("access", "/etc/ssh", "SSH 远程访问配置"),
+    ("access", "/root", "root 家目录"),
+    ("firewall", "/etc/firewalld", "防火墙配置"),
+    ("firewall", "/etc/sysconfig/iptables", "iptables 规则"),
+    ("firewall", "/etc/nftables.conf", "nftables 规则"),
+)
+
+PACKAGE_COMMANDS = frozenset(
+    {
+        "dnf",
+        "dnf5",
+        "yum",
+        "microdnf",
+        "rpm",
+        "apt",
+        "apt-get",
+        "dpkg",
+        "snap",
+        "flatpak",
+        "npm",
+        "yarn",
+        "pnpm",
+        "gem",
+        "cargo",
+    }
+)
+BOOT_COMMANDS = frozenset(
+    {
+        "grubby",
+        "grub2-mkconfig",
+        "grub2-set-default",
+        "grub2-install",
+        "grub2-reboot",
+        "kexec",
+        "reboot",
+        "shutdown",
+        "poweroff",
+        "halt",
+        "init",
+    }
+)
+KERNEL_COMMANDS = frozenset(
+    {
+        "modprobe",
+        "insmod",
+        "rmmod",
+        "depmod",
+        "sysctl",
+        "setenforce",
+        "semanage",
+        "mount",
+        "umount",
+        "swapon",
+        "swapoff",
+        "dd",
+        "blkdiscard",
+        "fdisk",
+        "sfdisk",
+        "gdisk",
+        "parted",
+        "wipefs",
+    }
+)
+FIREWALL_COMMANDS = frozenset(
+    {"firewall-cmd", "firewall-offline-cmd", "iptables", "ip6tables", "nft", "ufw"}
+)
+PRIVILEGE_COMMANDS = frozenset(
+    {
+        "useradd",
+        "usermod",
+        "userdel",
+        "groupadd",
+        "groupmod",
+        "groupdel",
+        "gpasswd",
+        "newusers",
+        "chpasswd",
+        "passwd",
+        "visudo",
+        "vipw",
+        "vigr",
+    }
+)
+OPAQUE_COMMANDS = frozenset(
+    {
+        "sh",
+        "bash",
+        "dash",
+        "zsh",
+        "ksh",
+        "csh",
+        "tcsh",
+        "fish",
+        "su",
+        "sudo",
+        "doas",
+        "env",
+        "xargs",
+        "unshare",
+        "nsenter",
+        "perl",
+        "ruby",
+        "node",
+        "nodejs",
+        "php",
+        "lua",
+        "busybox",
+        "systemd-run",
+        "chroot",
+        "pivot_root",
+        "setns",
+        "capsh",
+        "crontab",
+        "at",
+        "batch",
+        "docker",
+        "podman",
+        "nerdctl",
+        # 参数里能藏代码/子命令：awk 的 system()、sed 的 e 命令与 -i、tar 的
+        # --to-command、vim/less 的 !、git -c core.pager=、make 的 recipe、
+        # ssh -o ProxyCommand。
+        "awk",
+        "gawk",
+        "mawk",
+        "nawk",
+        "sed",
+        "ed",
+        "tar",
+        "bsdtar",
+        "make",
+        "gmake",
+        "vim",
+        "vi",
+        "nano",
+        "emacs",
+        "less",
+        "more",
+        "git",
+        "ssh",
+        "scp",
+        "sftp",
+    }
+)
+RECURSIVE_PERMISSION_COMMANDS = frozenset({"chmod", "chown", "chgrp", "chattr", "setfacl"})
+ALWAYS_PERMISSION_COMMANDS = frozenset({"setcap"})
+# 这些命令的参数里出现 /etc/... 就按“写系统配置”处理；只读的 cat/grep 不在此列。
+MUTATING_PATH_COMMANDS = frozenset(
+    {
+        "cp",
+        "mv",
+        "install",
+        "rm",
+        "ln",
+        "tee",
+        "truncate",
+        "sed",
+        "rsync",
+        "dd",
+        "chmod",
+        "chown",
+        "chgrp",
+        "setfacl",
+        "chattr",
+        "vi",
+        "vim",
+        "nano",
+        "ed",
+    }
+)
+MUTATING_SYSTEMCTL_VERBS = frozenset(
+    {
+        "start",
+        "stop",
+        "restart",
+        "reload",
+        "reload-or-restart",
+        "try-restart",
+        "force-reload",
+        "enable",
+        "disable",
+        "mask",
+        "unmask",
+        "daemon-reload",
+        "daemon-reexec",
+        "preset",
+        "preset-all",
+        "isolate",
+        "kill",
+        "clean",
+        "set-property",
+    }
+)
+BOOT_SYSTEMCTL_VERBS = frozenset(
+    {"reboot", "poweroff", "halt", "kexec", "suspend", "hibernate", "hybrid-sleep", "rescue", "emergency"}
+)
+DESTRUCTIVE_TOP_LEVEL = frozenset(
+    {"/", "/etc", "/usr", "/var", "/opt", "/boot", "/root", "/home", "/srv", "/lib", "/bin", "/sbin", "/dev"}
+)
+#: argv[0] 只认这四个目录里的真实文件（红队第 5 轮 critical）。
+#:
+#: 旧实现用原始字符串 ``startswith`` 判断“是不是系统目录里的程序”，于是
+#: ``/usr/bin/../tmp/id`` 前缀匹配 /usr/bin/、basename 又借 id 拿到 low，
+#: 最后原样以 root 执行了调用方给的路径。现在一律 realpath，并要求入口与目标
+#: 都属 root、组/其他不可写，所在目录也属 root 且不可写；执行层用解析出的
+#: 绝对路径替换 argv[0]，调用方给的路径永不直接执行。
+TRUSTED_EXEC_DIRS = ("/usr/bin", "/usr/sbin", "/bin", "/sbin")
+#: 解析裸命令名用的固定 PATH（不含 /usr/local/*：那可能是 pip/手工安装的写点）。
+TRUSTED_EXEC_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
+_TRUSTED_EXEC_DIR_REALS = frozenset(os.path.realpath(path) for path in TRUSTED_EXEC_DIRS)
+TEMP_DIRS = ("/tmp", "/var/tmp", "/dev/shm")
+FULL_BACKUP_CATEGORIES = frozenset(
+    {"code", "data", "package", "kernel", "opaque", "disk", "access", "unverified"}
+)
+
+# ---------------------------------------------------------------------------
+# 只读白名单（low 的唯一依据）
+# ---------------------------------------------------------------------------
+#: 每个只读命令的**正向**选项登记表（红队第 3 轮 verdict=fail 后从参数黑名单改成白名单）。
+#:
+#: 判定原则：
+#:   1. 黑名单永远漏参数：`journalctl --cursor-file=/tmp/x` 能写任意文件、`hostname
+#:      -F/tmp/name` 用 getopt 拼接绕过守卫、`dnf list --refresh` 刷写 root 缓存——
+#:      它们都只是“没被列进黑名单的写参数”。所以反过来：每个只读命令必须登记它
+#:      允许的选项，**没登记的一律 high**。
+#:   2. 短选项组按 getopt 语义逐字符校验（`-abc` → `-a -b -c`）；取值型选项在组里
+#:      不是最后一个字符时，剩余字符就是它的值（`-n50` → `-n 50`），否则值取下一个
+#:      token。所以 `-F/tmp/name` 会变成“-F 带值 /tmp/name”，而 -F 没登记 → high。
+#:   3. 长选项 `--opt=val` 拆成键与值：键必须登记；值单独校验（非空、≤256 字符、
+#:      不以 `-` 开头、无 NUL/换行），并且照样过路径/realpath 规则。
+#:   4. 位置参数按命令登记：`none` 不许有、`paths` 必须是路径类、`any` 是自由文本
+#:      （grep 的模式、systemctl 的 unit 名……），并可再挂一个动词校验函数。
+#:   5. 登记表之外的一切（含未来版本命令新增的选项）都是 high：先备份再执行。
+#:
+#: 宁可把常用只读命令的覆盖面收窄，也不要为了顺手放一个说不清副作用范围的选项进来。
+_POS_ANY = "any"
+_POS_PATHS = "paths"
+_POS_NONE = "none"
+
+#: firewall-cmd 只认固定开关（不带位置参数、不带自由值）。
+FIREWALL_READ_RE = re.compile(
+    r"^(?:--state|--permanent|--version|--help|--zone=\S+"
+    r"|--list-[a-z-]+|--get-[a-z-]+|--query-[a-z-]+|--info-[a-z-]+)$"
+)
+
+SYSTEMCTL_READ_VERBS = frozenset(
+    {
+        "status", "show", "is-active", "is-enabled", "is-failed",
+        "is-system-running", "list-units", "list-unit-files", "list-timers",
+        "list-sockets", "list-jobs", "list-dependencies", "list-machines",
+        "cat", "show-environment", "get-default",
+    }
+)
+
+#: 查询类包工具只认这些动词（`dnf list --refresh` 里的 --refresh 没登记 → high）。
+PACKAGE_QUERY_VERBS = frozenset(
+    {"list", "info", "check-update", "repolist", "repoquery", "search",
+     "provides", "whatprovides", "deplist", "leaves", "showduplicates"}
+)
+
+IP_OBJECTS = frozenset(
+    {"addr", "address", "a", "route", "r", "rt", "link", "l", "neigh", "n", "maddr"}
+)
+IP_READ_VERBS = frozenset({"show", "list", "sh", "ls"})
+
+
+def _find_positionals_ok(positionals: Sequence[str]) -> bool:
+    """find 的位置参数只能是路径或分组/取反符号。"""
+
+    return all(item in {"(", ")", "!"} or _path_like(item) for item in positionals)
+
+
+def _systemctl_positionals_ok(parsed: "ParsedArgs") -> bool:
+    if not parsed.positionals:
+        # 没有动词时只允许纯查询开关（`systemctl --version`）。
+        return all(option in {"--version", "--help", "-h", "--no-pager"} for option in parsed.options)
+    return parsed.positionals[0] in SYSTEMCTL_READ_VERBS
+
+
+def _package_query_positionals_ok(parsed: "ParsedArgs") -> bool:
+    return bool(parsed.positionals) and parsed.positionals[0] in PACKAGE_QUERY_VERBS
+
+
+def _ip_positionals_ok(parsed: "ParsedArgs") -> bool:
+    verbs = list(parsed.positionals)
+    if not verbs or verbs[0] not in IP_OBJECTS:
+        return False
+    if len(verbs) == 1:
+        return True
+    return verbs[1] in IP_READ_VERBS
+
+
+def _date_positionals_ok(parsed: "ParsedArgs") -> bool:
+    """`date +%F` 的 + 是格式串；不带 + 的位置参数才是“设置时间”。"""
+
+    return all(item.startswith("+") for item in parsed.positionals)
+
+
+def _f(text: str) -> frozenset[str]:
+    """把空格分隔的选项名变成 frozenset（写登记表用）。"""
+
+    return frozenset(text.split())
+
+
+@dataclass(frozen=True)
+class ReadOnlySpec:
+    """一个只读命令允许的选项与位置参数形状。"""
+
+    #: 允许的无取值选项（短选项写 -x，长选项写 --xxx），精确匹配
+    flags: frozenset[str] = frozenset()
+    #: 允许的取值选项；值取“组内剩余字符”或下一个 token
+    values: frozenset[str] = frozenset()
+    #: none / paths / any
+    positionals: str = _POS_ANY
+    max_positionals: int = 64
+    #: 位置参数语义校验（动词白名单等）
+    positional_check: Callable[["ParsedArgs"], bool] | None = None
+    #: 整个命令的每个参数都必须匹配这个正则（firewall-cmd 这类只认固定开关的）
+    whole_arg_re: "re.Pattern[str] | None" = None
+    #: 至少出现其中一个选项才算只读（rpm 必须带 -q/--query）
+    requires_flag: frozenset[str] = frozenset()
+
+
+#: 结构性危险词网（红队第 4 轮）：登记表里任何一个选项名，只要包含下面任一子串，
+#: `test_registry_has_no_dangerous_option_names` 就失败。名字不等于能力，但一个能执行外部
+#: 程序 / 写文件 / 读配置的选项几乎不可能不沾这些词。这条网专门用来**拦住未来往登记表里
+#: 加选项的编辑**；它是测试期判据，不是运行时判据（运行时只认下面的正向表）。
+#: 命中即删，宁可少支持一个只读开关：
+#:   pre      —— `rg --pre` 以当前权限执行任意程序（本轮 critical）
+#:   pager    —— 起分页器 = fork 外部程序（PAGER/LESS 环境可影响）
+#:   exec     —— `find -exec`、`tar --to-command` 一类
+#:   command  —— `--to-command` / `--command`
+#:   output   —— `-o/--output` 既可能是格式，也可能是输出文件
+#:   save / log / cursor / config / editor / shell / script / hook / plugin / load
+#:            —— 写文件、读配置、拉起编辑器/脚本/插件
+DANGEROUS_OPTION_FRAGMENTS: tuple[str, ...] = (
+    "pre",
+    "pager",
+    "exec",
+    "command",
+    "output",
+    "save",
+    "log",
+    "cursor",
+    "config",
+    "editor",
+    "shell",
+    "script",
+    "hook",
+    "plugin",
+    "load",
+)
+
+
+READ_ONLY_SPECS: dict[str, ReadOnlySpec] = {
+    # ---- 文件/文本查看 ---------------------------------------------------
+    "cat": ReadOnlySpec(
+        _f(
+            "-A -b -e -E -n -s -t -T -u -v --show-all --number --squeeze-blank "
+            "--show-ends --show-tabs --show-nonprinting --number-nonblank --help --version"
+        ),
+        positionals=_POS_PATHS,
+    ),
+    "tac": ReadOnlySpec(
+        _f("-b -r --before --regex --help --version"),
+        _f("-s --separator"),
+        positionals=_POS_PATHS,
+    ),
+    "head": ReadOnlySpec(
+        _f("-q -v -z --quiet --silent --verbose --zero-terminated --help --version"),
+        _f("-n --lines -c --bytes"),
+        positionals=_POS_PATHS,
+    ),
+    "tail": ReadOnlySpec(
+        _f("-q -v -z --quiet --silent --verbose --zero-terminated --help --version"),
+        _f("-n --lines -c --bytes"),
+        positionals=_POS_PATHS,
+    ),
+    "nl": ReadOnlySpec(
+        _f("--help --version"),
+        _f("-b -d -f -i -l -n -s -v -w"),
+        positionals=_POS_PATHS,
+    ),
+    "ls": ReadOnlySpec(
+        _f(
+            "-a -A -l -h -R -r -t -S -d -1 -i -n -s -F -p -C -x -m -g -o -Q -L -Z -X "
+            "--all --almost-all --human-readable --recursive --reverse --directory "
+            "--inode --numeric-uid-gid --size --classify --help --version"
+        ),
+        _f(
+            "-w -T -I --width --tabsize --ignore --hide --sort --time --format "
+            "--block-size --time-style"
+        ),
+        positionals=_POS_PATHS,
+    ),
+    "stat": ReadOnlySpec(
+        _f("-L -f -t --dereference --file-system --terse --help --version"),
+        _f("-c --format --printf"),
+        positionals=_POS_PATHS,
+    ),
+    # 红队第 4 轮：file 的三个能力必须从登记表删掉——
+    #   -z/--uncompress：对压缩文件 fork 外部解压程序（gzip/bzip2/xz…），等于执行外部程序；
+    #   -s/--special-files：真的去读块设备/字符设备（可能长时间阻塞）；
+    #   -C：编译 magic 文件（写文件）。
+    # 取值选项也一并收掉：-m/--magic-file、-f/--files-from、-e、-P/--parameter、-d 让调用方
+    # 指定“要解析的配置/输入”。不执行代码，但没必要给 root 开这条任意输入解析面。
+    "file": ReadOnlySpec(
+        _f(
+            "-b -i -l -L -h -v -N --brief --mime --mime-type --mime-encoding "
+            "--dereference --no-dereference --list --help --version"
+        ),
+        positionals=_POS_PATHS,
+    ),
+    "readlink": ReadOnlySpec(
+        _f(
+            "-f -e -m -n -q -s -v -z --canonicalize --canonicalize-existing "
+            "--canonicalize-missing --no-newline --quiet --silent --verbose --zero "
+            "--help --version"
+        ),
+        positionals=_POS_PATHS,
+    ),
+    # -L/--logical 不解析符号链接；分级本来就要真实路径，这个选项只会让语义更模糊。
+    "realpath": ReadOnlySpec(
+        _f(
+            "-e -m -s -q -P -z --canonicalize-existing --canonicalize-missing "
+            "--strip --quiet --physical --zero --help --version"
+        ),
+        _f("--relative-to --relative-base"),
+        positionals=_POS_PATHS,
+    ),
+    "basename": ReadOnlySpec(
+        _f("-a -z --multiple --zero --help --version"),
+        _f("-s --suffix"),
+        positionals=_POS_PATHS,
+    ),
+    "dirname": ReadOnlySpec(_f("-z --zero --help --version"), positionals=_POS_PATHS),
+    "wc": ReadOnlySpec(
+        _f(
+            "-c -m -l -L -w --bytes --chars --lines --max-line-length --words "
+            "--help --version"
+        ),
+        positionals=_POS_PATHS,
+    ),
+    "cut": ReadOnlySpec(
+        _f("-s --only-delimited -z --zero-terminated --complement --help --version"),
+        _f("-d --delimiter -f --fields -c --characters -b --bytes"),
+        positionals=_POS_PATHS,
+    ),
+    "grep": ReadOnlySpec(
+        _f(
+            "-i --ignore-case -v --invert-match -c --count -l --files-with-matches "
+            "-L --files-without-match -n --line-number -H --with-filename -h "
+            "--no-filename -r --recursive -R --dereference-recursive -E "
+            "--extended-regexp -F --fixed-strings -G --basic-regexp -P --perl-regexp "
+            "-o --only-matching -q --quiet --silent -s --no-messages -w --word-regexp "
+            "-x --line-regexp -a --text -I -z --null-data -b --byte-offset -Z --null "
+            "-y --help --version"
+        ),
+        _f(
+            "-e --regexp -f --file -m --max-count -A --after-context -B "
+            "--before-context -C --context --include --exclude --exclude-dir --color "
+            "--colour --label -d --directories"
+        ),
+    ),
+    "egrep": ReadOnlySpec(
+        _f(
+            "-i --ignore-case -v --invert-match -c --count -l --files-with-matches "
+            "-L --files-without-match -n --line-number -H --with-filename -h "
+            "--no-filename -r --recursive -R --dereference-recursive -o "
+            "--only-matching -q --quiet --silent -s --no-messages -w --word-regexp "
+            "-x --line-regexp -a --text -I -z --null-data -b --byte-offset -Z --null "
+            "--help --version"
+        ),
+        _f(
+            "-e --regexp -f --file -m --max-count -A --after-context -B "
+            "--before-context -C --context --include --exclude --exclude-dir --color "
+            "--label -d --directories"
+        ),
+    ),
+    "fgrep": ReadOnlySpec(
+        _f(
+            "-i --ignore-case -v --invert-match -c --count -l --files-with-matches "
+            "-L --files-without-match -n --line-number -H --with-filename -h "
+            "--no-filename -r --recursive -R --dereference-recursive -o "
+            "--only-matching -q --quiet --silent -s --no-messages -w --word-regexp "
+            "-x --line-regexp -a --text -I -z --null-data -b --byte-offset -Z --null "
+            "--help --version"
+        ),
+        _f(
+            "-e --regexp -f --file -m --max-count -A --after-context -B "
+            "--before-context -C --context --include --exclude --exclude-dir --color "
+            "--label -d --directories"
+        ),
+    ),
+    "rg": ReadOnlySpec(
+        _f(
+            "-i --ignore-case -n --line-number -l --files-with-matches -c --count "
+            "-v --invert-match -w --word-regexp -x --line-regexp -F --fixed-strings "
+            "-P --pcre2 --files --hidden -u --unrestricted -a --text -s "
+            "--case-sensitive -S --smart-case --no-ignore --no-ignore-vcs "
+            "--no-ignore-dot --no-ignore-parent --no-ignore-global "
+            "--no-ignore-messages --no-ignore-exclude --no-ignore-files -0 --null "
+            "--stats --json --heading --no-heading --column -b --byte-offset -H "
+            "--with-filename -I --no-filename --no-messages --passthru -N "
+            "--no-line-number -o --only-matching -q --quiet --trim --version --help"
+        ),
+        # 红队第 4 轮 critical：ripgrep 的 `--pre <cmd>` 会**以当前权限执行任意外部程序**
+        # （`rg --pre='id' x`），等于让一个 low 风险白名单命令直接拿到 root 执行权。
+        # `--pre-glob` 只服务于 --pre。两者都从登记表删除，现在 `rg --pre…` 一律 high。
+        _f(
+            "-e --regexp -f --file -g --glob -A --after-context -B --before-context "
+            "-C --context -m --max-count -t --type -T --type-not --max-depth --color "
+            "--colors --sort --context-separator --field-context-separator "
+            "--field-match-separator -r --replace --threads -j --encoding -E "
+            "--ignore-file --path-separator"
+        ),
+    ),
+    "md5sum": ReadOnlySpec(
+        _f(
+            "-c --check -b --binary -t --text --tag --quiet -w --warn --status "
+            "--strict --ignore-missing -z --zero --help --version"
+        ),
+        positionals=_POS_PATHS,
+    ),
+    "sha1sum": ReadOnlySpec(
+        _f(
+            "-c --check -b --binary -t --text --tag --quiet -w --warn --status "
+            "--strict --ignore-missing -z --zero --help --version"
+        ),
+        positionals=_POS_PATHS,
+    ),
+    "sha256sum": ReadOnlySpec(
+        _f(
+            "-c --check -b --binary -t --text --tag --quiet -w --warn --status "
+            "--strict --ignore-missing -z --zero --help --version"
+        ),
+        positionals=_POS_PATHS,
+    ),
+    "cksum": ReadOnlySpec(
+        _f("-b -t -z --zero --help --version"),
+        _f("-a --algorithm"),
+        positionals=_POS_PATHS,
+    ),
+    "cmp": ReadOnlySpec(
+        _f("-s --silent --quiet -l --verbose -b --print-bytes --help --version"),
+        _f("-i --ignore-initial -n --bytes"),
+        positionals=_POS_PATHS,
+    ),
+    "diff": ReadOnlySpec(
+        _f(
+            "-u -q -r -N -y -c -a -w -i -B -E -Z -s -p -t --brief --recursive "
+            "--new-file --side-by-side --ignore-case --ignore-all-space "
+            "--ignore-space-change --ignore-blank-lines --text "
+            "--report-identical-files --show-c-function --expand-tabs "
+            "--no-dereference --strip-trailing-cr --help --version"
+        ),
+        _f(
+            "-U --unified -C --context -x --exclude -X --exclude-from -I "
+            "--ignore-matching-lines -L --label --from-file --to-file -S "
+            "--starting-file --horizon-lines -F --show-function-line"
+        ),
+        positionals=_POS_PATHS,
+    ),
+    "od": ReadOnlySpec(
+        _f("-a -b -c -d -f -i -l -o -s -x --help --version"),
+        _f("-A --address-radix -j --skip-bytes -N --read-bytes -t --format -w --width -S --strings"),
+        positionals=_POS_PATHS,
+    ),
+    "hexdump": ReadOnlySpec(
+        _f("-b -c -C -d -o -v -x --help --version"),
+        _f("-e --format -f --format-file -n --length -s --skip"),
+        positionals=_POS_PATHS,
+    ),
+    "strings": ReadOnlySpec(
+        _f("-a -f --all --print-file-name -v --version -h --help"),
+        _f("-n --bytes -t --radix -e --encoding"),
+        positionals=_POS_PATHS,
+    ),
+    "find": ReadOnlySpec(
+        # 红队第 4 轮：-executable 名字命中危险词表（语义上只是谓词，保守删掉）；
+        # -printf 的格式串无法与位置参数区分（会被当成非路径 → high），不登记免得“登记了却用不了”。
+        _f(
+            "-print -print0 -ls -depth -mount -xdev -empty -readable -writable "
+            "-true -false -not -a -and -o -or -P -L -H "
+            "-ignore_readdir_race -noignore_readdir_race -noleaf --help --version"
+        ),
+        _f(
+            "-name -iname -path -ipath -wholename -iwholename -lname -ilname -type "
+            "-xtype -maxdepth -mindepth -mtime -atime -ctime -mmin -amin -cmin -size "
+            "-perm -user -group -uid -gid -newer -newermt -regex -iregex -links"
+        ),
+        positional_check=lambda parsed: _find_positionals_ok(parsed.positionals),
+    ),
+    # ---- 进程/内存/CPU/磁盘/网络状态 --------------------------------------
+    "ps": ReadOnlySpec(
+        _f(
+            "-a -e -f -u -x -A -T -w -H -j -l -r -S -V -y -c -d -m -n -h "
+            "--no-headers --headers --help --version"
+        ),
+        _f("-o --format -p --pid -C --cmd -U -G --group -t --tty --sort -g --sid -q -N"),
+        max_positionals=16,
+    ),
+    "pstree": ReadOnlySpec(
+        _f(
+            "-a --arguments -p --show-pids -u --uid-changes -l --long -n "
+            "--numeric-sort -s --show-parents -t --thread-names -T --hide-threads -A "
+            "--ascii -G --vt100 -U --unicode -c --compact -V --version -h --help"
+        ),
+        max_positionals=16,
+    ),
+    "free": ReadOnlySpec(
+        _f(
+            "-b -k -m -g -h -t -w -l --bytes --kibi --mebi --gibi --tebi --pebi "
+            "--human --total --wide --lohi --help --version"
+        ),
+        positionals=_POS_NONE,
+    ),
+    "uptime": ReadOnlySpec(
+        _f("-s --since -h --help -V --version"), positionals=_POS_NONE
+    ),
+    "uname": ReadOnlySpec(
+        _f(
+            "-a -s -n -r -v -m -p -i -o --all --kernel-name --nodename "
+            "--kernel-release --kernel-version --machine --processor "
+            "--hardware-platform --operating-system --help --version"
+        ),
+        positionals=_POS_NONE,
+    ),
+    "id": ReadOnlySpec(
+        _f(
+            "-a -g -G -n -r -u -Z -z --group --groups --name --real --user "
+            "--context --zero --help --version"
+        ),
+        max_positionals=4,
+    ),
+    "groups": ReadOnlySpec(_f("--help --version"), max_positionals=4),
+    "whoami": ReadOnlySpec(positionals=_POS_NONE),
+    "who": ReadOnlySpec(
+        _f(
+            "-a -b -d -H -m -p -q -r -s -t -T -u --all --boot --dead --heading "
+            "--process --count --runlevel --short --time --users --message "
+            "--writable --help --version"
+        ),
+        max_positionals=2,
+    ),
+    "w": ReadOnlySpec(
+        _f(
+            "-h --no-header -s --short -f --from -i --ip-addr -u --no-current -V "
+            "--version --help"
+        ),
+        max_positionals=2,
+    ),
+    "last": ReadOnlySpec(
+        _f(
+            "-a --hostlast -d --dns -F --fulltimes -i --ip -R --nohostname -w "
+            "--fullnames -x --system --help --version"
+        ),
+        _f("-n --limit -f --file -s --since -t --until --time-format"),
+        max_positionals=4,
+    ),
+    "lastlog": ReadOnlySpec(
+        _f("-h --help -V --version"),
+        _f("-b --before -t --time -u --user"),
+        positionals=_POS_NONE,
+    ),
+    # 红队第 4 轮：这四条会按「间隔」无限轮询（`vmstat 1`、`iostat -x 1` 永不退出），
+    # 只允许一次性采样 —— 位置参数一律不许有，避免把 root 代理自己卡到超时。
+    "vmstat": ReadOnlySpec(
+        _f(
+            "-a --active -f --forks -m --slabs -s --stats -d --disk -D --disk-sum "
+            "-p --partition -t --timestamp -w --wide -y --no-first -n --one-header "
+            "-V --version -h --help"
+        ),
+        _f("-S --unit"),
+        positionals=_POS_NONE,
+    ),
+    "iostat": ReadOnlySpec(
+        _f("-c -d -h -k -m -N -t -x -y -z -j --human --compact --version --help"),
+        _f("--dec -p -g -o"),
+        positionals=_POS_NONE,
+    ),
+    "mpstat": ReadOnlySpec(
+        _f("-A -u -V -h -n -I -T --dec --help --version"),
+        _f("-P -o"),
+        positionals=_POS_NONE,
+    ),
+    "pidstat": ReadOnlySpec(
+        _f("-d -r -s -u -v -w -h -t -V -l -R --human --verbose --help --version"),
+        _f("-p -C -G --dec -T"),
+        positionals=_POS_NONE,
+    ),
+    "lsof": ReadOnlySpec(
+        _f("-i -n -P -t -a -l -U -V -X -b -w -h --help --version"),
+        _f("-p -u -c -F -d -g -L -S -o -s"),
+        max_positionals=8,
+    ),
+    "nproc": ReadOnlySpec(
+        _f("--all --help --version"), _f("--ignore --cpus"), positionals=_POS_NONE
+    ),
+    "getconf": ReadOnlySpec(_f("-a -v --help --version"), max_positionals=4),
+    "getenforce": ReadOnlySpec(positionals=_POS_NONE),
+    "sestatus": ReadOnlySpec(
+        _f("-b --boot -v --verbose -h --help -V --version"), positionals=_POS_NONE
+    ),
+    "lsblk": ReadOnlySpec(
+        _f(
+            "-a --all -b --bytes -d --nodeps -D --discard -f --fs -h --help -J "
+            "--json -l --list -m --perms -n --noheadings -p --paths -r --raw -S "
+            "--scsi -s --inverse -T --tree -V --version -z --zoned"
+        ),
+        _f("-e --exclude -I --include -x --sort"),
+        max_positionals=8,
+    ),
+    "lsmod": ReadOnlySpec(positionals=_POS_NONE),
+    "lscpu": ReadOnlySpec(
+        _f(
+            "-b --online -B --bytes -c --offline -C --caches -e --extended -h --help "
+            "-J --json -p --parse -x --hex -y --physical -V --version"
+        ),
+        _f("-s --sysroot"),
+        positionals=_POS_NONE,
+    ),
+    "lspci": ReadOnlySpec(
+        _f("-m -n -v -vv -vvv -k -t -x -xxx -xxxx -b -D -M -P -q -r --help --version"),
+        _f("-s -d -i -F -A"),
+        max_positionals=4,
+    ),
+    "lsusb": ReadOnlySpec(
+        _f("-v -t -V --version -h --help"), _f("-s -d"), positionals=_POS_NONE
+    ),
+    "lsns": ReadOnlySpec(
+        _f(
+            "-n --noheadings -r --raw -J --json -W --no-wrap -u --notruncate -l "
+            "--list -T --tree -V --version -h --help"
+        ),
+        _f("-t --type -p --task --persistent"),
+        max_positionals=4,
+    ),
+    "blkid": ReadOnlySpec(
+        _f(
+            "-p --probe -l --list-one -i --info -u --usages -k --list-filesystems "
+            "-d --no-encoding -h --help -V --version"
+        ),
+        # -c/--cache-file 会创建/更新缓存文件（写任意路径），不登记；--output 名字命中词表。
+        _f("-s --match-tag -t --match-token -U --uuid -L --label"),
+        max_positionals=8,
+    ),
+    "findmnt": ReadOnlySpec(
+        _f(
+            "-A --all -a --ascii -D --df -f --first-only -g --fake -h --help -i "
+            "--invert -J --json -k --kernel -l --list -m --mountinfo -n --noheadings "
+            "-P --pairs -r --raw -R --real -s --fstab -u --notruncate -v --nofsroot "
+            "-x --verify --verbose --version"
+        ),
+        _f(
+            "-t --types -F --tab-file -T --target -S --source "
+            "-M --mountpoint -N --task -O --options"
+        ),
+        positionals=_POS_PATHS,
+    ),
+    "mountpoint": ReadOnlySpec(
+        _f("-q --quiet -d --fs-devno -n --nofollow -x --devno -h --help -V --version"),
+        positionals=_POS_PATHS,
+    ),
+    "df": ReadOnlySpec(
+        _f(
+            "-a --all -h --human-readable -H --si -i --inodes -k -l --local -m -P "
+            "--portability -T --print-type --total -v --verbose --help --version"
+        ),
+        _f("-B --block-size -t --type -x --exclude"),
+        positionals=_POS_PATHS,
+    ),
+    "du": ReadOnlySpec(
+        _f(
+            "-a --all -b --bytes -c --total -h --human-readable -k -L --dereference "
+            "-l --count-links -m -P -s --summarize -S --separate-dirs -x "
+            "--one-file-system -0 --null --apparent-size --help --version"
+        ),
+        _f("-B --block-size -d --max-depth -t --threshold --exclude -X --exclude-from --time"),
+        positionals=_POS_PATHS,
+    ),
+    "ss": ReadOnlySpec(
+        _f(
+            "-a --all -l --listening -n --numeric -p --processes -t --tcp -u --udp "
+            "-r --raw -s --summary -e --extended -o --options -m --memory -i --info "
+            "-4 -6 -0 --packet -w --wide -x --unix -Z --contexts --no-header -h "
+            "--help -V --version"
+        ),
+        _f("-f --family -A --query -D --diag -F --filter -N --net"),
+        max_positionals=8,
+    ),
+    "netstat": ReadOnlySpec(
+        _f(
+            "-a --all -l --listening -n --numeric -p --programs -t --tcp -u --udp "
+            "-r --route -s --statistics -e --extend -o --timers -g --groups -i "
+            "--interfaces -M --masquerade -v --verbose -W --wide -x --unix -Z "
+            "--context -4 -6 -h --help -V --version"
+        ),
+        max_positionals=8,
+    ),
+    "printenv": ReadOnlySpec(_f("-0 --null"), max_positionals=16),
+    "which": ReadOnlySpec(
+        _f(
+            "-a --all -s --skip-dot -t --skip-tilde -p --show-dot -i --show-tilde "
+            "-v --version -h --help"
+        ),
+        max_positionals=8,
+    ),
+    # ---- 带动词/专用守卫的只读用法 ----------------------------------------
+    # 红队第 1/4 轮：systemctl/journalctl 的 pager 与输出格式选项一律不登记。`--no-pager` 名字
+    # 命中词表（输出本来就走管道，不会起 pager）；`-o/--output` 只影响格式、不写文件，但长名
+    # 命中词表，按“长名短名一起删”的规矩连 `-o` 也不登记。
+    "systemctl": ReadOnlySpec(
+        _f(
+            "--no-legend --no-block -l --full --all -a --quiet -q --plain "
+            "--value --show-types --failed --help --version"
+        ),
+        _f("-p --property -t --type -n --lines --state --timestamp --job-mode"),
+        positional_check=_systemctl_positionals_ok,
+    ),
+    "journalctl": ReadOnlySpec(
+        _f(
+            "--no-hostname -k --dmesg --utc -r --reverse -x -e "
+            "-a --all -q --quiet -l --full -m --merge -b --boot "
+            "--list-boots --disk-usage --header --no-full --system --user "
+            "--help --version"
+        ),
+        _f(
+            "-u --unit -n --lines --since --until -p --priority "
+            "-t --identifier -g --grep -S -U --facility -F --field"
+        ),
+        positionals=_POS_NONE,
+    ),
+    # 红队第 4 轮：-c/--configfiles、--changelog、--scripts 三个长名命中危险词表（前两个只是
+    # 展示包内配置/变更日志，--scripts 只打印 scriptlet 不执行），按结构性规则一律不登记。
+    # -V/--verify 只读文件并与 rpmdb 比对，不跑脚本。
+    "rpm": ReadOnlySpec(
+        _f(
+            "-q -V -a -l -d -f -p -s -v -h --all --list --docfiles --dump "
+            "--state --whatprovides --whatrequires --requires --provides "
+            "--last --filesbypkg --fileclass --filecolor --fileprovide "
+            "--filerequire --version --help --nodigest --nosignature --nodeps"
+        ),
+        _f("--qf --queryformat"),
+        requires_flag=_f("-q --query -V --verify"),
+        max_positionals=32,
+    ),
+    "dnf": ReadOnlySpec(
+        _f(
+            "-q --quiet -v --verbose -C --cacheonly --showduplicates "
+            "--installed --available --all --extras --updates --upgrades --recent "
+            "--security --bugfix --enhancement --newpackage --obsoletes --help "
+            "--version --nodocs --no-color"
+        ),
+        _f(
+            "-d --debuglevel --color --enablerepo --disablerepo --releasever --repo "
+            "--repoid --exclude --arch --forcearch --disableexcludes"
+        ),
+        positional_check=_package_query_positionals_ok,
+    ),
+    "dnf5": ReadOnlySpec(
+        _f(
+            "-q --quiet -v --verbose -C --cacheonly --showduplicates "
+            "--installed --available --all --extras --updates --upgrades --recent "
+            "--security --bugfix --enhancement --newpackage --obsoletes --help "
+            "--version --nodocs --no-color"
+        ),
+        _f(
+            "-d --debuglevel --color --enablerepo --disablerepo --releasever --repo "
+            "--repoid --exclude --arch --forcearch --disableexcludes"
+        ),
+        positional_check=_package_query_positionals_ok,
+    ),
+    "yum": ReadOnlySpec(
+        _f(
+            "-q --quiet -v --verbose -C --cacheonly --showduplicates "
+            "--installed --available --all --extras --updates --upgrades --recent "
+            "--security --bugfix --enhancement --newpackage --obsoletes --help "
+            "--version --nodocs --no-color"
+        ),
+        _f(
+            "-d --debuglevel --color --enablerepo --disablerepo --releasever --repo "
+            "--repoid --exclude --arch --forcearch --disableexcludes"
+        ),
+        positional_check=_package_query_positionals_ok,
+    ),
+    "microdnf": ReadOnlySpec(
+        _f(
+            "-q --quiet -v --verbose -C --cacheonly --showduplicates "
+            "--installed --available --all --extras --updates --upgrades --recent "
+            "--help --version --nodocs --no-color"
+        ),
+        _f(
+            "-d --debuglevel --color --enablerepo --disablerepo --releasever --repo "
+            "--repoid --exclude --arch --forcearch --disableexcludes"
+        ),
+        positional_check=_package_query_positionals_ok,
+    ),
+    "ip": ReadOnlySpec(
+        _f(
+            "-b -br --brief -s --stats -d -details -j -json -n -netns -o "
+            "-oneline -r -resolve -a -all -4 -6 -0 -V -h -help --help --version"
+        ),
+        _f("-f --family -l --loops -N"),
+        positional_check=_ip_positionals_ok,
+    ),
+    "date": ReadOnlySpec(
+        _f(
+            "-u --utc --universal -R --rfc-email -I --iso-8601 --rfc-3339 -h --help "
+            "--version"
+        ),
+        _f("-d --date -f --file -r --reference"),
+        positional_check=_date_positionals_ok,
+    ),
+    "hostname": ReadOnlySpec(
+        _f(
+            "-f --fqdn -s --short -d --domain -i --ip-address -I --all-ip-addresses "
+            "-a --alias -A --all-fqdns -v --verbose -V --version -h --help"
+        ),
+        positionals=_POS_NONE,
+    ),
+    "firewall-cmd": ReadOnlySpec(whole_arg_re=FIREWALL_READ_RE),
+}
+
+#: 兼容旧名字：白名单就是登记表的键集合，也是 low 的唯一来源。
+READ_ONLY_COMMANDS = frozenset(READ_ONLY_SPECS)
+
+#: 任何白名单命令带上这些选项就升 high：它们能把输出/动作交给文件或子进程。
+FORBIDDEN_ARG_TOKENS = frozenset(
+    {
+        "--to-command", "--rsh-command", "--checkpoint-action", "--in-place",
+        "--delete", "--outfile", "--output-file", "--compress-program",
+        "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprintf",
+        "-fprint0", "-fls",
+    }
+)
+FORBIDDEN_ARG_PREFIXES = (
+    "--to-command=",
+    "--rsh-command=",
+    "--checkpoint-action=",
+    "--in-place=",
+    "--outfile=",
+    "--output-file=",
+    "--compress-program=",
+)
+
+#: 会写文件系统的命令。它们永远 high（无论目标是不是 /tmp），目标本身是符号链接时
+#: 额外记一条命中共审计/交接文档使用。
+WRITE_COMMANDS = frozenset(
+    set(MUTATING_PATH_COMMANDS)
+    | {"mkdir", "rmdir", "touch", "mkfifo", "mknod", "patch", "unzip", "cpio"}
+)
+
+
+@dataclass(frozen=True)
+class RiskHit:
+    rule: str
+    category: str
+    detail: str
+
+
+@dataclass(frozen=True)
+class Risk:
+    level: str
+    profile: str
+    hits: tuple[RiskHit, ...]
+
+
+def _add(hits: list[RiskHit], seen: set[tuple[str, str]], rule: str, category: str, detail: str) -> None:
+    key = (rule, detail[:200])
+    if key in seen:
+        return
+    seen.add(key)
+    hits.append(RiskHit(rule=rule, category=category, detail=detail[:200]))
+
+
+def _scan_tokens(argv: Sequence[str]) -> Iterable[str]:
+    for token in argv:
+        yield token
+        if "=" in token:
+            yield token.split("=", 1)[1]
+        if "," in token:
+            for part in token.split(","):
+                if part:
+                    yield part
+
+
+def _recursive_flag(args: Sequence[str]) -> bool:
+    for arg in args:
+        if arg == "--recursive":
+            return True
+        if arg.startswith("-") and not arg.startswith("--") and "R" in arg[1:]:
+            return True
+    return False
+
+
+def _temp_path(path: str) -> bool:
+    return any(path == root or path.startswith(root + "/") for root in TEMP_DIRS)
+
+
+def _path_like(token: str) -> bool:
+    """像路径的参数才值得 realpath：绝对/相对路径或含 / 的片段。"""
+
+    if not token or token.startswith("-"):
+        return False
+    return token.startswith("/") or "/" in token or token.startswith((".", "~"))
+
+
+def _real_path(token: str) -> str | None:
+    """解析到真实路径。
+
+    目标不存在时 ``realpath`` 会解析到最近存在的父目录再把剩余部分拼回去，正是
+    分级需要的行为。命令执行时 ``cwd="/"``，所以相对路径按 / 解析。
+    """
+
+    try:
+        absolute = token if token.startswith("/") else posixpath.join("/", token)
+        return os.path.realpath(absolute)
+    except (OSError, ValueError):  # pragma: no cover - realpath 基本不抛
+        return None
+
+
+def _is_symlink(path: str) -> bool:
+    try:
+        return stat.S_ISLNK(os.lstat(path).st_mode)
+    except OSError:
+        return False
+
+
+def _root_owned_dir(path: str) -> bool:
+    """目录属 root 且组/其他不可写；否则 jarvis 能在里面换文件。"""
+
+    try:
+        info = os.stat(path)
+    except OSError:
+        return False
+    return (
+        stat.S_ISDIR(info.st_mode)
+        and info.st_uid == 0
+        and not info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+    )
+
+
+def resolve_trusted_command(command: str) -> str | None:
+    """把 argv[0] 解析成 root 可信的绝对路径；解析不出可信结果就返回 ``None``。
+
+    红队第 5 轮 critical：旧实现只看原始字符串是否以可信目录开头，
+    ``/usr/bin/../tmp/id`` 于是能借 ``id`` 的 basename 拿到 low，并让 broker
+    以 root 执行调用方给的路径。现在的规则：
+
+      * 裸命令名只用固定 PATH（``TRUSTED_EXEC_PATH``）解析，不读进程环境；
+      * 非裸名直接 realpath，结果必须落在 ``TRUSTED_EXEC_DIRS`` 里；
+      * 入口与目标都必须是 root 属主、组/其他不可写的普通文件（或 root 在可信
+        目录里建的别名链接，如 ``/usr/bin/awk -> gawk``），所在目录也属 root
+        且组/其他不可写；
+      * 返回的永远是 realpath，执行层用它替换 argv[0]。
+    """
+
+    text = str(command)
+    if not text or "\x00" in text:
+        return None
+    if "/" in text:
+        candidate = text
+    else:
+        if text in {".", ".."}:
+            return None
+        candidate = shutil.which(text, path=TRUSTED_EXEC_PATH)
+        if not candidate:
+            return None
+    try:
+        entry = os.lstat(candidate)
+    except OSError:
+        return None
+    # 入口本身只接受 root 的普通文件或 root 建的符号链接。
+    if entry.st_uid != 0:
+        return None
+    if not (stat.S_ISREG(entry.st_mode) or stat.S_ISLNK(entry.st_mode)):
+        return None
+    if stat.S_ISREG(entry.st_mode) and entry.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        return None
+    # 入口所在目录必须是可信目录本身（不允许 /usr/bin/../tmp/id 这种穿越）。
+    parent = posixpath.dirname(posixpath.normpath(candidate))
+    if os.path.realpath(parent) not in _TRUSTED_EXEC_DIR_REALS or not _root_owned_dir(parent):
+        return None
+    real = os.path.realpath(candidate)
+    real_dir = posixpath.dirname(real)
+    if real_dir not in _TRUSTED_EXEC_DIR_REALS or not _root_owned_dir(real_dir):
+        return None
+    try:
+        target = os.stat(real)
+    except OSError:
+        return None
+    if not stat.S_ISREG(target.st_mode) or target.st_uid != 0:
+        return None
+    if target.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        return None
+    return real
+
+
+def secure_argv(argv: Sequence[str]) -> list[str] | None:
+    """返回把 argv[0] 换成可信绝对路径后的副本；不可信就返回 ``None``。
+
+    执行层唯一的入口：调用方给的路径永不直接执行。
+    """
+
+    tokens = [str(item) for item in argv]
+    if not tokens:
+        return None
+    resolved = resolve_trusted_command(tokens[0])
+    if resolved is None:
+        return None
+    return [resolved, *tokens[1:]]
+
+
+def argv0_low_eligible(command: str) -> bool:
+    """``low`` 的 argv[0] 只认两种形态（红队第 5 轮 critical 的原话）：
+
+      * 裸命令名（不带 `/`）；
+      * realpath 后正好等于可信目录下的**同名**文件（`/bin/cat` → `/usr/bin/cat`）。
+
+    `/usr/bin/../tmp/id`、`/usr/local/bin/x`、`/opt/jarvis/x` 都不满足 → high。
+    非裸名的别名链接（`/usr/bin/egrep`）也按这条规则升 high；执行层仍能解析它，
+    只是要先备份。
+    """
+
+    text = str(command)
+    if not text:
+        return False
+    if "/" not in text:
+        return True
+    resolved = resolve_trusted_command(text)
+    return resolved is not None and posixpath.basename(resolved) == posixpath.basename(text)
+
+
+@dataclass(frozen=True)
+class ParsedArgs:
+    """登记表校验后的参数视图（只用于判定，不用于执行）。"""
+
+    options: tuple[str, ...] = ()
+    values: tuple[tuple[str, str], ...] = ()
+    positionals: tuple[str, ...] = ()
+    error: str | None = None
+
+
+def split_long_option(token: str) -> tuple[str, str | None]:
+    """``--opt=val`` → ``("--opt", "val")``；``--opt`` → ``("--opt", None)``。"""
+
+    if not token.startswith("--"):
+        raise ValueError("not a long option: " + token)
+    key, sep, value = token.partition("=")
+    return key, (value if sep else None)
+
+
+def split_short_options(token: str) -> list[str]:
+    """``-abc`` → ``["-a", "-b", "-c"]``（getopt 的短选项组拆解）。
+
+    ``--long``、``-``、空串和普通位置参数原样返回，交给别的分支处理。
+    """
+
+    if token.startswith("--") or not token.startswith("-") or token == "-":
+        return [token]
+    return ["-" + char for char in token[1:]]
+
+
+def _option_value_ok(value: str) -> bool:
+    """取值型选项的值：非空、有界、不以 ``-`` 开头（否则等于又塞了一个选项）。"""
+
+    if not value or len(value) > 256:
+        return False
+    if value.startswith("-"):
+        return False
+    return not any(char in value for char in "\x00\n\r")
+
+
+def parse_read_only_args(spec: ReadOnlySpec, args: Sequence[str]) -> ParsedArgs:
+    """按登记表解析参数；任何未登记/形状不对的选项都返回 error（→ high）。"""
+
+    options: list[str] = []
+    values: list[tuple[str, str]] = []
+    positionals: list[str] = []
+    index = 0
+    total = len(args)
+    end_of_options = False
+    while index < total:
+        token = str(args[index])
+        index += 1
+        if end_of_options:
+            positionals.append(token)
+            continue
+        if token == "--":
+            end_of_options = True
+            continue
+        if token.startswith("--"):
+            key, inline = split_long_option(token)
+            if key in spec.values:
+                value = inline
+                if value is None:
+                    if index >= total:
+                        return ParsedArgs(error=f"选项缺少取值: {key}")
+                    value = str(args[index])
+                    index += 1
+                if not _option_value_ok(value):
+                    return ParsedArgs(error=f"选项取值非法: {key}")
+                options.append(key)
+                values.append((key, value))
+                continue
+            if key in spec.flags:
+                if inline is not None:
+                    return ParsedArgs(error=f"选项不接受取值: {key}")
+                options.append(key)
+                continue
+            return ParsedArgs(error=f"未登记的长选项: {key}")
+        if token.startswith("-") and token != "-":
+            # 单破折号长选项（find -name、ps -eo、rpm -q …）先整体匹配登记表：
+            # 命中了就是一个原子选项，否则按 getopt 短选项组逐字符拆（-abc → -a -b -c）。
+            if token in spec.values:
+                if index >= total:
+                    return ParsedArgs(error=f"选项缺少取值: {token}")
+                value = str(args[index])
+                index += 1
+                if not _option_value_ok(value):
+                    return ParsedArgs(error=f"选项取值非法: {token}")
+                options.append(token)
+                values.append((token, value))
+                continue
+            if len(token) > 2 and token in spec.flags:
+                options.append(token)
+                continue
+            group = token[1:]
+            cursor = 0
+            while cursor < len(group):
+                key = "-" + group[cursor]
+                cursor += 1
+                if key in spec.values:
+                    rest = group[cursor:]
+                    if rest:
+                        value = rest
+                    else:
+                        if index >= total:
+                            return ParsedArgs(error=f"选项缺少取值: {key}")
+                        value = str(args[index])
+                        index += 1
+                    if not _option_value_ok(value):
+                        return ParsedArgs(error=f"选项取值非法: {key}")
+                    options.append(key)
+                    values.append((key, value))
+                    break
+                if key not in spec.flags:
+                    return ParsedArgs(error=f"未登记的短选项: {key}（来自 {token}）")
+                options.append(key)
+            continue
+        positionals.append(token)
+    if len(positionals) > spec.max_positionals:
+        return ParsedArgs(error="位置参数过多")
+    return ParsedArgs(
+        options=tuple(options), values=tuple(values), positionals=tuple(positionals)
+    )
+
+
+def guard_read_only(base: str, args: Sequence[str]) -> tuple[str, str] | None:
+    """正向白名单闸门：``None`` 表示“可证明只读”，否则给出拒绝原因。"""
+
+    spec = READ_ONLY_SPECS.get(base)
+    if spec is None:
+        return "not-allowlisted", f"不在只读白名单: {base}"
+    for arg in args:
+        if arg in FORBIDDEN_ARG_TOKENS or arg.startswith(FORBIDDEN_ARG_PREFIXES):
+            return "unsafe-argument", f"{base} 带可写/可执行选项: {arg}"
+    joined = " ".join(args)[:120]
+    if spec.whole_arg_re is not None:
+        if not args or not all(spec.whole_arg_re.match(str(arg)) for arg in args):
+            return "unregistered-option", f"{base} 的参数不在只读登记表: {joined}"
+        return None
+    parsed = parse_read_only_args(spec, args)
+    if parsed.error is not None:
+        return "unregistered-option", f"{base}: {parsed.error}（{joined}）"
+    if spec.requires_flag and not (spec.requires_flag & set(parsed.options)):
+        return "unsafe-argument", f"{base} 缺少只读动词: {joined}"
+    if spec.positionals == _POS_NONE and parsed.positionals:
+        return "unsafe-argument", f"{base} 不接受位置参数: {parsed.positionals[0][:60]}"
+    if spec.positionals == _POS_PATHS and not all(
+        _path_like(item) for item in parsed.positionals
+    ):
+        return "unsafe-argument", f"{base} 的位置参数不是路径: {joined}"
+    if spec.positional_check is not None and not spec.positional_check(parsed):
+        return "unsafe-argument", f"{base} 的位置参数不是只读用法: {joined}"
+    return None
+
+
+def _read_only_verdict(tokens: Sequence[str]) -> tuple[str, str] | None:
+    """``None`` 表示“可证明只读”；否则返回 (rule, detail) 作为升级依据。
+
+    low 的唯一依据：`argv[0]` 在正向登记表 `READ_ONLY_SPECS` 里，且每个选项都在
+    该命令的登记集合内、位置参数形状合法。登记表之外的一切（未知选项、未知命令）
+    都返回拒绝原因 → 调用方升 high。
+    """
+
+    if not tokens:
+        return "not-allowlisted", "空 argv"
+    base = os.path.basename(str(tokens[0]))
+    if not base:
+        return "not-allowlisted", f"不在只读白名单: {tokens[0]}"
+    return guard_read_only(base, [str(token) for token in tokens[1:]])
+
+
+def classify(argv: Sequence[str]) -> Risk:
+    """Return the risk of running ``argv`` as root.
+
+    Reads filesystem *metadata* (realpath/lstat) to see through symlinks, but
+    never executes anything and never writes.  Only the root broker and its
+    tests call it.
+
+    ``low`` is reserved for argv that can be *proven* read-only: an allowlisted
+    command, only read-only arguments, and no protected path -- including the
+    realpath of every path-like argument.  Everything else is ``high``.
+    """
+
+    hits: list[RiskHit] = []
+    seen: set[tuple[str, str]] = set()
+    tokens = [str(item) for item in argv]
+    for token in _scan_tokens(tokens):
+        candidates = [token]
+        if token.startswith("/"):
+            normalized = posixpath.normpath(token)
+            if normalized != token:
+                candidates.append(normalized)
+        elif _path_like(token):
+            candidates.append(posixpath.join("/", token))
+        for candidate in candidates:
+            for category, prefix, label in PATH_RULES:
+                if prefix in candidate:
+                    _add(hits, seen, "path:" + prefix, category, f"{label}: {candidate}")
+        # 符号链接/父目录链接解析后的真实路径同样算数（/tmp/x -> /etc/shadow）。
+        if _path_like(token):
+            real = _real_path(token)
+            if real and real not in candidates:
+                for category, prefix, label in PATH_RULES:
+                    if prefix in real:
+                        _add(
+                            hits,
+                            seen,
+                            "symlink-path:" + prefix,
+                            category,
+                            f"{label}（经符号链接 {token} → {real}）",
+                        )
+
+    # “可证明只读”只对 argv[0] 生效：后面再出现的包管理/防火墙词只是参数。
+    # 红队第 5 轮 critical：low 只认“裸命令名”或“realpath 落在可信目录里的文件”。
+    # 非裸名先解析，解析不出来（如 `/usr/bin/../tmp/id`）直接 high；执行层同样拒绝。
+    argv0 = tokens[0] if tokens else ""
+    argv0_trusted = argv0_low_eligible(argv0)
+    verdict = _read_only_verdict(tokens)
+    read_only = verdict is None and argv0_trusted
+
+    basenames = [os.path.basename(token) for token in tokens]
+    if not argv0_trusted:
+        _add(
+            hits,
+            seen,
+            "untrusted-argv0",
+            "opaque",
+            f"argv[0] 不是可信目录里的真实可执行文件: {argv0}",
+        )
+    for index, base in enumerate(basenames[:1] if read_only else basenames):
+        rest = tokens[index + 1 :]
+        if base in PACKAGE_COMMANDS and not (index == 0 and read_only):
+            _add(hits, seen, "package", "package", base)
+        if base in BOOT_COMMANDS or base.startswith("grub2-"):
+            _add(hits, seen, "boot-command", "boot", base)
+        if base in KERNEL_COMMANDS or base.startswith("mkfs") or base.startswith("fsck"):
+            _add(hits, seen, "kernel-command", "kernel", base)
+        if base in FIREWALL_COMMANDS and not (index == 0 and read_only):
+            _add(hits, seen, "firewall", "firewall", base)
+        if base in PRIVILEGE_COMMANDS:
+            _add(hits, seen, "privilege-command", "privilege", base)
+        if base in ALWAYS_PERMISSION_COMMANDS:
+            _add(hits, seen, "permission-capability", "privilege", base)
+        if base in RECURSIVE_PERMISSION_COMMANDS and _recursive_flag(rest):
+            _add(hits, seen, "permission-recursive", "privilege", base + " -R")
+        if base in OPAQUE_COMMANDS or base.startswith("python"):
+            _add(hits, seen, "opaque-interpreter", "opaque", f"无法静态判定: {base}")
+        if base == "pip" or re.fullmatch(r"pip3(?:\.\d+)?", base):
+            _add(hits, seen, "package-pip", "package", base)
+        if base == "find" and any(arg in {"-exec", "-execdir", "-ok", "-okdir", "-delete"} for arg in rest):
+            _add(hits, seen, "opaque-find-exec", "opaque", "find -exec/-delete")
+        if base == "systemctl":
+            if any(arg in BOOT_SYSTEMCTL_VERBS for arg in rest):
+                _add(hits, seen, "systemctl-boot", "boot", "systemctl 引导/电源动作")
+            elif any(arg in MUTATING_SYSTEMCTL_VERBS for arg in rest):
+                _add(hits, seen, "systemctl-mutating", "service", "systemctl 启停/改单元")
+        if base == "service" and any(arg in MUTATING_SYSTEMCTL_VERBS for arg in rest):
+            _add(hits, seen, "service-command", "service", "service 启停")
+        if base in {"rm", "mv"}:
+            for arg in rest:
+                candidate = posixpath.normpath(arg) if arg.startswith("/") else arg
+                if arg in DESTRUCTIVE_TOP_LEVEL:
+                    _add(hits, seen, "destructive-top-level", "disk", f"{base} {arg}")
+                if candidate.startswith("/") and not _temp_path(candidate):
+                    _add(hits, seen, f"destructive-{base}", "disk", f"{base} {candidate}")
+        if base in MUTATING_PATH_COMMANDS:
+            for arg in rest:
+                for part in (arg, *arg.split("=", 1)[1:]):
+                    candidate = posixpath.normpath(part) if part.startswith("/") else part
+                    if candidate == "/etc" or candidate.startswith("/etc/"):
+                        if (
+                            not candidate.startswith("/etc/systemd/")
+                            and not candidate.startswith("/etc/jarvis/")
+                            and not candidate.startswith("/etc/nginx/")
+                        ):
+                            _add(hits, seen, "etc-write", "config", f"写系统配置: {candidate}")
+
+    # 写类命令的目标本身是符号链接：即使它指向 /tmp，也可能在分级后被换成别的位置，
+    # 记一条命中让审计/交接文档看得见（这些命令本来就都是 high）。
+    if basenames and basenames[0] in WRITE_COMMANDS:
+        for arg in tokens[1:]:
+            for part in (arg, *arg.split("=", 1)[1:]):
+                if not part.startswith("/") or not _is_symlink(part):
+                    continue
+                _add(
+                    hits,
+                    seen,
+                    "symlink-write-target",
+                    "unverified",
+                    f"{basenames[0]} 的目标本身是符号链接: {part} → {_real_path(part)}",
+                )
+
+    # 白名单闸门：到这一步还没命中任何规则，也只有在“能证明只读”时才允许 low。
+    if not hits and not read_only and verdict is not None:
+        rule, detail = verdict
+        _add(hits, seen, rule, "unverified", detail)
+
+    if not hits:
+        return Risk(level="low", profile="none", hits=())
+    profile = "full" if any(hit.category in FULL_BACKUP_CATEGORIES for hit in hits) else "config"
+    return Risk(level="high", profile=profile, hits=tuple(hits))
+
+
+def risk_summary(risk: Risk, *, limit: int = 20) -> dict[str, Any]:
+    return {
+        "level": risk.level,
+        "profile": risk.profile,
+        "hits": [
+            dict(rule=hit.rule, category=hit.category, detail=redact_text(hit.detail))
+            for hit in risk.hits[:limit]
+        ],
+        "hit_count": len(risk.hits),
+    }
+
+
+# ---------------------------------------------------------------------------
+# 脱敏
+# ---------------------------------------------------------------------------
+#: 取值本身就是秘密的选项名（`--password hunter2` 这种两段式）。
+SECRET_FLAG_RE = re.compile(
+    r"(?i)^--?(?:password|passwd|pass|passphrase|pwd|token|secret|api[-_]?key|"
+    r"access[-_]?key|private[-_]?key|client[-_]?secret|auth[-_]?token|authorization|"
+    r"cookie|session[-_]?id|signature|sig|credential|credentials|user|username)$"
+)
+#: 短选项把秘密写在同一个 token 里：``mysql -pP@ss`` / ``curl -uadmin:pw``。
+#: 红队 high 通道会把 argv 上传网盘，所以夹带形式必须一起脱敏。
+SECRET_SHORT_ATTACHED_RE = re.compile(r"(?i)^(-[puakP])(\S+)$")
+#: 单独成 token 的 ``user:password``（curl -u / 连接串凭据）：右侧 ≥8 字符且含字母才算。
+USERINFO_SECRET_RE = re.compile(r"^[^\s:/@]{1,64}:([^\s:@]{8,})$")
+#: `key=value` / `key: value` / `key value` 形式（argv、reason、handoff 都会过一遍）。
+#: 红队第 3 轮 high-4：交接文档把 argv/reason 原文上传网盘，只脱敏 handoff 是不够的。
+SECRET_PAIR_RE = re.compile(
+    r"(?i)\b(pass(?:word|wd|phrase)?|pwd|token|secret|api[-_]?key|access[-_]?key|"
+    r"private[-_]?key|client[-_]?secret|auth(?:orization|[-_]?token)?|cookie|"
+    r"session[-_]?id|sig(?:nature)?|credential(?:s)?)"
+    r"(\s*[=:]\s*|\s+)([^\s'\"]+)"
+)
+#: 整块私钥（PEM/OpenSSH），BEGIN/END 之间全部替换。
+PRIVATE_KEY_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+    re.S,
+)
+BEARER_RE = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{8,}")
+OPENAI_STYLE_KEY_RE = re.compile(r"\bsk-[A-Za-z0-9_-]{8,}")
+AWS_ACCESS_KEY_RE = re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")
+GITHUB_TOKEN_RE = re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b")
+#: 长随机串：≥40 位、大小写数字都有才当成秘密（git SHA 是纯 hex，必须留着，
+#: 否则交接文档里的 HEAD 会被抹掉）。已知安全前缀直接保留。
+LONG_RANDOM_RE = re.compile(r"(?<![A-Za-z0-9+/_=-])([A-Za-z0-9+/_=-]{40,})(?![A-Za-z0-9+/_=-])")
+SAFE_TOKEN_PREFIXES = (
+    "/",
+    "handoff-",
+    "jarvis-",
+    "jarvis_",
+    "root_exec",
+    "backup-ok",
+    "sha256:",
+    "sha1:",
+)
+
+
+def _mask_long_random(match: "re.Match[str]") -> str:
+    token = match.group(1)
+    lowered = token.lower()
+    if lowered.startswith(SAFE_TOKEN_PREFIXES):
+        return token
+    if not (
+        any(char.isupper() for char in token)
+        and any(char.islower() for char in token)
+        and any(char.isdigit() for char in token)
+    ):
+        return token
+    return "***"
+
+
+def redact_text(text: str) -> str:
+    """统一脱敏：私钥块、Bearer、sk-*/AKIA/gh*_、`key=value`、长随机串。
+
+    同一套规则用于审计日志、交接文档（argv/reason/handoff/命中明细）和回执摘要。
+    """
+
+    out = str(text)
+    if not out:
+        return out
+    out = PRIVATE_KEY_RE.sub("<private-key-redacted>", out)
+    out = BEARER_RE.sub("Bearer ***", out)
+    out = OPENAI_STYLE_KEY_RE.sub("sk-***", out)
+    out = AWS_ACCESS_KEY_RE.sub("AKIA***", out)
+    out = GITHUB_TOKEN_RE.sub("gh***", out)
+    out = SECRET_PAIR_RE.sub(r"\1\2***", out)
+    out = LONG_RANDOM_RE.sub(_mask_long_random, out)
+    return out
+
+
+def redact_argv(argv: Sequence[str]) -> list[str]:
+    out: list[str] = []
+    mask_next = False
+    for token in argv:
+        if mask_next:
+            out.append("***")
+            mask_next = False
+            continue
+        if SECRET_FLAG_RE.match(token):
+            out.append(token)
+            mask_next = True
+            continue
+        attached = SECRET_SHORT_ATTACHED_RE.match(token)
+        if attached:
+            out.append(attached.group(1) + "***")
+            continue
+        userinfo = USERINFO_SECRET_RE.match(token)
+        if userinfo and any(char.isalpha() for char in userinfo.group(1)):
+            out.append("***")
+            continue
+        out.append(redact_text(token))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 配置与结果载体
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class Settings:
+    queue: Path
+    results: Path
+    lock: Path
+    audit: Path
+    backup_script: Path
+    baidu_python: str
+    baidu_client: Path
+    baidu_home: Path
+    owner: str
+    repo: Path
+    work_dir: Path
+    backup_timeout_s: float = 3600.0
+    upload_timeout_s: float = 600.0
+    keep_results: int = KEEP_RESULTS
+    use_backup_profile: bool = True
+
+
+def settings_from_env(environ: Mapping[str, str] | None = None) -> Settings:
+    env = os.environ if environ is None else environ
+    return Settings(
+        queue=Path(env.get("JARVIS_ROOT_EXEC_QUEUE", DEFAULT_QUEUE)),
+        results=Path(env.get("JARVIS_ROOT_EXEC_RESULTS", DEFAULT_RESULTS)),
+        lock=Path(env.get("JARVIS_ROOT_EXEC_LOCK", DEFAULT_LOCK)),
+        audit=Path(env.get("JARVIS_ROOT_EXEC_AUDIT", DEFAULT_AUDIT)),
+        backup_script=Path(env.get("JARVIS_ROOT_EXEC_BACKUP", DEFAULT_BACKUP)),
+        baidu_python=env.get("JARVIS_ROOT_EXEC_BAIDU_PYTHON", DEFAULT_BAIDU_PYTHON),
+        baidu_client=Path(env.get("JARVIS_ROOT_EXEC_BAIDU_CLIENT", DEFAULT_BAIDU_CLIENT)),
+        baidu_home=Path(env.get("JARVIS_ROOT_EXEC_BAIDU_HOME", DEFAULT_BAIDU_HOME)),
+        owner=env.get("JARVIS_ROOT_EXEC_OWNER", DEFAULT_OWNER),
+        repo=Path(env.get("JARVIS_ROOT_EXEC_REPO", DEFAULT_REPO)),
+        work_dir=Path(env.get("JARVIS_ROOT_EXEC_WORK_DIR", DEFAULT_WORK_DIR)),
+        backup_timeout_s=float(env.get("JARVIS_ROOT_EXEC_BACKUP_TIMEOUT", "3600")),
+        upload_timeout_s=float(env.get("JARVIS_ROOT_EXEC_UPLOAD_TIMEOUT", "600")),
+        keep_results=int(env.get("JARVIS_ROOT_EXEC_KEEP", str(KEEP_RESULTS))),
+        use_backup_profile=env.get("JARVIS_ROOT_EXEC_BACKUP_PROFILE", "1") not in {"0", "off", "false"},
+    )
+
+
+@dataclass
+class BackupOutcome:
+    ok: bool
+    name: str | None = None
+    remote: str | None = None
+    parts: int | None = None
+    bytes: int | None = None
+    profile: str | None = None
+    duration_s: float | None = None
+    error: str | None = None
+    output_tail: str = ""
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "name": self.name,
+            "remote": self.remote,
+            "parts": self.parts,
+            "bytes": self.bytes,
+            "profile": self.profile,
+            "duration_s": self.duration_s,
+            "error": self.error,
+        }
+
+
+@dataclass
+class UploadOutcome:
+    ok: bool
+    remote_path: str | None = None
+    bytes: int | None = None
+    error: str | None = None
+    output_tail: str = ""
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"ok": self.ok, "remote": self.remote_path, "bytes": self.bytes, "error": self.error}
+
+
+@dataclass
+class ExecOutcome:
+    rc: int | None
+    stdout: str = ""
+    stderr: str = ""
+    duration_s: float = 0.0
+    timed_out: bool = False
+    error: str | None = None
+
+
+@dataclass
+class Deps:
+    backup: Callable[[str, Settings], BackupOutcome]
+    upload: Callable[[Path, str, Settings], UploadOutcome]
+    execute: Callable[[Sequence[str], float, Settings], ExecOutcome]
+    git_head: Callable[[Settings], str]
+    now: Callable[[], datetime]
+    hostname: Callable[[], str]
+    kernel: Callable[[], str]
+
+
+# ---------------------------------------------------------------------------
+# 外部进程
+# ---------------------------------------------------------------------------
+def _clean_env() -> dict[str, str]:
+    return {
+        "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "HOME": "/root",
+        "LANG": "C.UTF-8",
+        "TZ": "UTC",
+    }
+
+
+def _tail_text(value: Any, limit: int = 4000) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        value = value.decode("utf-8", "replace")
+    text = str(value)
+    return text if len(text) <= limit else text[-limit:]
+
+
+def run_process(
+    argv: Sequence[str], *, timeout: float, env: Mapping[str, str] | None = None
+) -> tuple[int | None, str, str, bool, str | None]:
+    """Run argv without a shell; kill the whole process group on timeout."""
+
+    try:
+        proc = subprocess.Popen(
+            list(argv),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            errors="replace",
+            env=dict(env or _clean_env()),
+            cwd="/",
+            start_new_session=True,
+        )
+    except OSError as exc:
+        return None, "", "", False, "spawn_failed:" + type(exc).__name__
+    timed_out = False
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                os.killpg(proc.pid, sig)
+            except ProcessLookupError:
+                pass
+            try:
+                stdout, stderr = proc.communicate(timeout=5)
+                break
+            except subprocess.TimeoutExpired:
+                continue
+        else:  # pragma: no cover - the group resisted SIGKILL
+            stdout, stderr = "", ""
+    return proc.returncode, stdout or "", stderr or "", timed_out, None
+
+
+def _script_supports_profile(script: Path) -> bool:
+    try:
+        return "--profile" in script.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+
+
+BACKUP_OK_RE = re.compile(
+    r"^backup-ok:\s*name=(?P<name>\S+)\s+remote=(?P<remote>.+?)\s+parts=(?P<parts>\d+)"
+    r"\s+bytes=(?P<bytes>\d+)\s+profile=(?P<profile>\w+)\s*$",
+    re.MULTILINE,
+)
+
+
+def parse_backup_output(stdout: str) -> dict[str, Any] | None:
+    """只认 `backup-ok: … profile=<x>`；旧版 `uploaded: …` 回执不再接受。
+
+    红队第 3 轮 high-5 + medium：旧回执不带 profile，broker 无法确认“这次备份是不是
+    它要的档位”，于是 config 备份能顶上 full 请求。缺 profile 的回执一律当不可解析
+    → `backup_failed:backup_unparsed_output`（fail-closed）；部署时 backup_server.sh
+    必须与 broker 同步更新（见 docs/k0/root_exec.md §6）。
+    """
+
+    match = BACKUP_OK_RE.search(stdout)
+    if match is None:
+        return None
+    return {
+        "name": match.group("name"),
+        "remote": match.group("remote").strip(),
+        "parts": int(match.group("parts")),
+        "bytes": int(match.group("bytes")),
+        "profile": match.group("profile"),
+    }
+
+
+def default_backup(profile: str, settings: Settings) -> BackupOutcome:
+    argv = [str(settings.backup_script)]
+    if settings.use_backup_profile and _script_supports_profile(settings.backup_script):
+        argv.extend(["--profile", profile])
+    started = time.monotonic()
+    rc, stdout, stderr, timed_out, error = run_process(
+        argv, timeout=settings.backup_timeout_s, env=_clean_env()
+    )
+    duration = round(time.monotonic() - started, 1)
+    if timed_out:
+        return BackupOutcome(ok=False, error="backup_timeout", duration_s=duration, output_tail=_tail_text(stdout))
+    if error:
+        return BackupOutcome(ok=False, error=error, duration_s=duration)
+    if rc != 0:
+        return BackupOutcome(
+            ok=False,
+            error=f"backup_exit_{rc}",
+            duration_s=duration,
+            output_tail=_tail_text((stdout or "") + "\n" + (stderr or "")),
+        )
+    parsed = parse_backup_output(stdout)
+    if parsed is None:
+        return BackupOutcome(
+            ok=False, error="backup_unparsed_output", duration_s=duration, output_tail=_tail_text(stdout)
+        )
+    # 回执声明的 profile 必须与请求完全一致：full 请求只接受 full 回执。
+    if parsed.get("profile") != profile:
+        return BackupOutcome(
+            ok=False,
+            error="backup_profile_mismatch",
+            profile=str(parsed.get("profile")),
+            duration_s=duration,
+            output_tail=_tail_text(stdout),
+        )
+    return BackupOutcome(
+        ok=True,
+        name=parsed["name"],
+        remote=parsed["remote"],
+        parts=parsed["parts"],
+        bytes=parsed["bytes"],
+        profile=profile,
+        duration_s=duration,
+    )
+
+
+LS_LINE_RE = re.compile(r"^\s*([\d,]+)\s+\S+\s+(.+?)\s*$")
+
+
+def parse_ls(stdout: str, name: str) -> int | None:
+    for line in stdout.splitlines():
+        match = LS_LINE_RE.match(line)
+        if not match:
+            continue
+        path = match.group(2)
+        if path.rstrip("/").endswith("/" + name):
+            return int(match.group(1).replace(",", ""))
+    return None
+
+
+def default_upload(path: Path, remote_dir: str, settings: Settings) -> UploadOutcome:
+    env = _clean_env()
+    env["HERMES_HOME"] = str(settings.baidu_home)
+    expected = path.stat().st_size
+    rc, stdout, stderr, timed_out, error = run_process(
+        [settings.baidu_python, str(settings.baidu_client), "put", str(path), remote_dir],
+        timeout=settings.upload_timeout_s,
+        env=env,
+    )
+    if timed_out:
+        return UploadOutcome(ok=False, error="upload_timeout")
+    if error:
+        return UploadOutcome(ok=False, error=error)
+    if rc != 0:
+        return UploadOutcome(
+            ok=False,
+            error=f"upload_exit_{rc}",
+            output_tail=_tail_text((stdout or "") + "\n" + (stderr or "")),
+        )
+    rc, listing, stderr, timed_out, error = run_process(
+        [settings.baidu_python, str(settings.baidu_client), "ls", remote_dir],
+        timeout=settings.upload_timeout_s,
+        env=env,
+    )
+    last_error = "verify_not_listed"
+    last_output = ""
+    # 百度网盘的列表接口偶尔比 put 慢一拍；给三次机会，仍不一致就按失败处理。
+    for attempt in range(3):
+        if timed_out:
+            return UploadOutcome(ok=False, error="verify_timeout")
+        if error or rc != 0:
+            last_error = error or f"verify_exit_{rc}"
+            last_output = stderr
+        else:
+            found = parse_ls(listing, path.name)
+            if found == expected:
+                return UploadOutcome(
+                    ok=True, remote_path=remote_dir.rstrip("/") + "/" + path.name, bytes=expected
+                )
+            last_error = (
+                "verify_not_listed" if found is None else f"verify_size_mismatch:{found}!={expected}"
+            )
+            last_output = listing
+        if attempt < 2:
+            time.sleep(2)
+            rc, listing, stderr, timed_out, error = run_process(
+                [settings.baidu_python, str(settings.baidu_client), "ls", remote_dir],
+                timeout=settings.upload_timeout_s,
+                env=env,
+            )
+    return UploadOutcome(ok=False, error=last_error, output_tail=_tail_text(last_output))
+
+
+def default_execute(argv: Sequence[str], timeout: float, settings: Settings) -> ExecOutcome:
+    started = time.monotonic()
+    # 最后一道闸：即使调用方绕过 handle_request，也绝不执行调用方给的路径。
+    exec_argv = secure_argv(argv)
+    if exec_argv is None:
+        return ExecOutcome(rc=None, duration_s=0.0, error="untrusted_argv0")
+    rc, stdout, stderr, timed_out, error = run_process(exec_argv, timeout=timeout, env=_clean_env())
+    return ExecOutcome(
+        rc=rc,
+        stdout=stdout,
+        stderr=stderr,
+        duration_s=round(time.monotonic() - started, 3),
+        timed_out=timed_out,
+        error=error,
+    )
+
+
+def default_git_head(settings: Settings) -> str:
+    rc, stdout, _stderr, _timed_out, error = run_process(
+        ["git", "-C", str(settings.repo), "rev-parse", "HEAD"], timeout=20
+    )
+    if error or rc != 0:
+        return "unknown"
+    return stdout.strip() or "unknown"
+
+
+def default_now() -> datetime:
+    return datetime.now().astimezone()
+
+
+def default_hostname() -> str:
+    return socket.gethostname()
+
+
+def default_kernel() -> str:
+    try:
+        return os.uname().release
+    except AttributeError:  # pragma: no cover - non-POSIX test host
+        return "unknown"
+
+
+def default_deps() -> Deps:
+    return Deps(
+        backup=default_backup,
+        upload=default_upload,
+        execute=default_execute,
+        git_head=default_git_head,
+        now=default_now,
+        hostname=default_hostname,
+        kernel=default_kernel,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 交接文档
+# ---------------------------------------------------------------------------
+def handoff_markdown(
+    *,
+    request: Mapping[str, Any],
+    risk: Risk,
+    backup: BackupOutcome,
+    git_head: str,
+    host: str,
+    kernel: str,
+    now: datetime,
+) -> str:
+    """Build the markdown a different AI needs to repair the machine."""
+
+    # 红队第 3 轮 high-4：这份文档会传到百度网盘，argv/reason/命中明细必须先脱敏，
+    # 不能只脱敏 handoff。秘密原文一律不落文档，只留 *** 占位。
+    argv_json = json.dumps(redact_argv(request["argv"]), ensure_ascii=False, indent=2)
+    hits = (
+        "\n".join(
+            f"- `{hit.rule}`（{hit.category}）：{redact_text(hit.detail)}" for hit in risk.hits
+        )
+        or "- （无）"
+    )
+    handoff_text = redact_text(str(request.get("handoff") or "（JARVIS 未提供补充说明）"))
+    reason_text = redact_text(str(request.get("reason", "")))
+    profile = backup.profile or "unknown"
+    head = git_head if git_head not in ("", "unknown") else "<以 snap/git/HEAD 文件为准>"
+    db_note = (
+        "本次 profile=full，包含 SQLite 快照（snap/db/）。"
+        if profile == "full"
+        else "本次 profile=config，**不含数据库快照**（该命令只命中配置/服务类风险）。"
+    )
+    return f"""# JARVIS root.exec 交接文档
+
+> 这是 JARVIS 在执行可能危及系统的 root 命令**之前**自动生成的恢复说明。
+> 如果你（另一个 AI 或运维人员）接手，请先读完本文再动服务器。
+
+## 摘要
+
+- 生成时间：{now.isoformat()}
+- 主机：{host}
+- 内核：{kernel}
+- 请求 id：`{request['id']}`
+- K0 job：`{request.get('job_id') or '(none)'}`
+- 触发原因：{reason_text}
+- 风险等级：**{risk.level}**；备份 profile：`{profile}`
+- 备份名：`{backup.name}`
+- 百度网盘目录：`{backup.remote}`
+- 备份片数/字节：{backup.parts} 片 / {backup.bytes} 字节
+- 交接文档：`HANDOFF-{request['id']}.md`（与备份分片同目录）
+
+## 风险命中
+
+{hits}
+
+{db_note}
+
+## 将要执行的命令（原文）
+
+```json
+{argv_json}
+```
+
+JARVIS 的交接说明：
+
+{handoff_text}
+
+## 回滚/恢复步骤
+
+1. **取回备份**（任意联网机器；也可在服务器上用 baidu_client.py）：
+   ```bash
+   python3 baidu_client.py ls '{backup.remote}'
+   mkdir -p /var/tmp/jarvis-restore
+   for p in $(python3 baidu_client.py ls '{backup.remote}' | awk '{{print $NF}}' | grep 'part-'); do
+     python3 baidu_client.py get "$p" "/var/tmp/jarvis-restore/$(basename "$p")"
+   done
+   ```
+2. **解密解包**（口令在 Sir 的 Mac Hermes `.env` 的 `JARVIS_BACKUP_PASSPHRASE`，
+   或服务器 `/etc/jarvis/backup.pass`；本文档不写口令）：
+   ```bash
+   cat /var/tmp/jarvis-restore/{backup.name}.tgz.enc.part-* \\
+     | openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass file:/etc/jarvis/backup.pass \\
+     | tar -xzf - -C /var/tmp/jarvis-restore
+   ```
+3. **先校验再还原**：
+   ```bash
+   for db in /var/tmp/jarvis-restore/snap/db/*.db /var/tmp/jarvis-restore/snap/db/*.sqlite3; do
+     [ -f "$db" ] && sqlite3 "$db" 'PRAGMA integrity_check;'
+   done
+   git init -q --bare /var/tmp/jarvis-verify.git
+   git --git-dir=/var/tmp/jarvis-verify.git bundle verify /var/tmp/jarvis-restore/snap/git/jarvis-all.bundle
+   ```
+4. **还原数据库**（仅 profile=full；先停守护进程，避免边写边覆盖）：
+   ```bash
+   systemctl stop jarvis-daemon
+   cp -a /var/tmp/jarvis-restore/snap/db/*.db /var/lib/jarvis/loop-data/
+   cp -a /var/tmp/jarvis-restore/snap/db/k0.sqlite3 /var/lib/jarvis/k0/k0.sqlite3
+   rm -f /var/lib/jarvis/loop-data/*.db-wal /var/lib/jarvis/loop-data/*.db-shm
+   ```
+5. **还原代码到备份时的 HEAD**（当前 HEAD 应为 `{head}`）：
+   ```bash
+   git clone /var/tmp/jarvis-restore/snap/git/jarvis-all.bundle /var/tmp/jarvis-code
+   cd /var/tmp/jarvis-code
+   git checkout -f {head}
+   # 不删服务器上的 .git/.venv；只覆盖代码文件
+   rsync -a --exclude .git --exclude .venv /var/tmp/jarvis-code/ /opt/jarvis/
+   # 若 /opt/jarvis/.git 本身完好，也可直接：
+   # git -C /opt/jarvis fetch /var/tmp/jarvis-restore/snap/git/jarvis-all.bundle 'refs/heads/*:refs/remotes/restore/*'
+   # git -C /opt/jarvis checkout -f {head}
+   # 依赖有变动时按项目现有方式重装（pyproject.toml）
+   ```
+6. **还原配置**：
+   ```bash
+   cp -a /var/tmp/jarvis-restore/snap/etc/etc-jarvis/. /etc/jarvis/
+   cp -a /var/tmp/jarvis-restore/snap/etc/systemd/jarvis-*.service /etc/systemd/system/
+   cp -a /var/tmp/jarvis-restore/snap/etc/jarvis-wss.conf /etc/nginx/conf.d/ 2>/dev/null || true
+   # 若本次动过用户/权限/防火墙/引导，另见 snap/etc/system-etc 与 snap/etc/boot
+   systemctl daemon-reload
+   ```
+7. **重启并验证**：
+   ```bash
+   systemctl start jarvis-daemon
+   systemctl status jarvis-daemon --no-pager
+   /opt/jarvis/.venv/bin/python /opt/jarvis/scripts/healthcheck.py  # 或项目现有的体检脚本
+   ```
+8. 若无法判断，**不要继续改**：保留现场，先只读排查，并联系 Sir。
+
+## 审计
+
+本次请求与结果追加写在 `/var/log/jarvis-root-broker.jsonl`（root 只读，密钥脱敏）。
+同一行里的 `id` 即本请求 id，可用于串起备份、交接文档与执行结果。
+"""
+
+
+# ---------------------------------------------------------------------------
+# 队列校验/回执/审计
+# ---------------------------------------------------------------------------
+def owner_ids(settings: Settings) -> tuple[int, int]:
+    try:
+        return pwd.getpwnam(settings.owner).pw_uid, grp.getgrnam(settings.owner).gr_gid
+    except KeyError:
+        return os.getuid(), os.getgid()
+
+
+def _valid_timeout(value: Any) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and MIN_COMMAND_TIMEOUT_S <= float(value) <= MAX_COMMAND_TIMEOUT_S
+    )
+
+
+def _read_bounded(path: Path, *, uid: int | None = None) -> tuple[bytes, str | None]:
+    """Read one request; never follow links, never block, never trust the path twice.
+
+    ``O_NONBLOCK`` matters: a FIFO dropped into the spool by a jarvis-group user
+    used to block ``os.open`` forever and freeze this single-threaded broker -
+    the only privilege channel. The owner/type/size checks run on the *same fd*
+    that is read (``fstat``), so a rename race cannot swap in a different inode
+    between validation and execution.
+    """
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        return b"", "unreadable:" + type(exc).__name__
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            return b"", "not_regular_file"
+        if uid is not None and info.st_uid != uid:
+            return b"", "wrong_owner"
+        if info.st_size > MAX_REQUEST_BYTES:
+            return b"", "too_large"
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1  # ownership moved to the handle
+            raw = handle.read(MAX_REQUEST_BYTES + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(raw) > MAX_REQUEST_BYTES:
+        return b"", "too_large"
+    return raw, None
+
+
+def validate_request(path: Path, raw: bytes, uid: int) -> tuple[dict[str, Any] | None, str | None]:
+    try:
+        info = path.lstat()
+    except OSError as exc:
+        return None, "unreadable:" + type(exc).__name__
+    if not stat.S_ISREG(info.st_mode):
+        return None, "not_regular_file"
+    if info.st_uid != uid:
+        return None, "wrong_owner"
+    if len(raw) > MAX_REQUEST_BYTES:
+        return None, "too_large"
+    try:
+        request = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None, "bad_json"
+    if not isinstance(request, dict):
+        return None, "bad_shape"
+    keys = set(request)
+    if keys - REQUEST_KEYS:
+        return None, "bad_keys"
+    if not {"schema", "id", "argv", "reason"} <= keys:
+        return None, "bad_keys"
+    if request["schema"] != REQ_SCHEMA:
+        return None, "bad_schema"
+    if not isinstance(request["id"], str) or not ID_RE.match(request["id"]) or path.stem != request["id"]:
+        return None, "bad_id"
+    argv = request["argv"]
+    if not isinstance(argv, list) or not 1 <= len(argv) <= MAX_ARGV:
+        return None, "bad_argv"
+    for item in argv:
+        if not isinstance(item, str) or not item or len(item) > MAX_ARG_CHARS or "\x00" in item:
+            return None, "bad_argv"
+    reason = request["reason"]
+    if not isinstance(reason, str) or not reason.strip() or len(reason) > MAX_REASON_CHARS:
+        return None, "bad_reason"
+    if "timeout_s" in request and not _valid_timeout(request["timeout_s"]):
+        return None, "bad_timeout"
+    if "handoff" in request:
+        handoff = request["handoff"]
+        if not isinstance(handoff, str) or len(handoff) > MAX_HANDOFF_CHARS:
+            return None, "bad_handoff"
+    if "job_id" in request:
+        job_id = request["job_id"]
+        if not isinstance(job_id, str) or (job_id and not JOB_RE.match(job_id)):
+            return None, "bad_job_id"
+    return request, None
+
+
+def write_result(rid: str, payload: Mapping[str, Any], gid: int, results: Path) -> None:
+    results.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=results, prefix=".tmp-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(dict(payload), handle, ensure_ascii=False, sort_keys=True)
+        os.chmod(tmp, 0o640)
+        try:
+            os.chown(tmp, 0, gid)
+        except PermissionError:
+            pass
+        os.replace(tmp, results / (rid + ".json"))
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def append_audit(settings: Settings, record: Mapping[str, Any]) -> None:
+    settings.audit.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps(dict(record), ensure_ascii=False, sort_keys=True) + "\n"
+    fd = os.open(settings.audit, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, line.encode("utf-8"))
+    finally:
+        os.close(fd)
+
+
+def _audit_common(request: Mapping[str, Any], risk: Risk, now: datetime) -> dict[str, Any]:
+    return {
+        "ts": now.isoformat(),
+        "id": request["id"],
+        "job_id": request.get("job_id"),
+        "argv": redact_argv(request["argv"]),
+        "reason": redact_text(str(request["reason"]))[:500],
+        "risk": risk_summary(risk),
+    }
+
+
+def _write_handoff_file(text: str, request_id: str, settings: Settings) -> Path:
+    """Write HANDOFF-<id>.md inside a private temp dir (upload keeps the name)."""
+
+    settings.work_dir.mkdir(parents=True, exist_ok=True)
+    directory = Path(tempfile.mkdtemp(dir=settings.work_dir, prefix=f"handoff-{request_id}-"))
+    path = directory / f"HANDOFF-{request_id}.md"
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(text)
+    return path
+
+
+# ---------------------------------------------------------------------------
+# 单条请求
+# ---------------------------------------------------------------------------
+def handle_request(
+    request: Mapping[str, Any],
+    *,
+    settings: Settings,
+    deps: Deps,
+    risk: Risk | None = None,
+) -> dict[str, Any]:
+    """Classify, (back up + hand off), then execute.  Never raises for命令失败.
+
+    ``risk`` 由调用方传入时不再重新分级：分级读文件系统元数据，重复分级会在
+    “分级→执行”之间引入第二个不一致的判定（审计记录与决策不符）。
+    """
+
+    rid = str(request["id"])
+    started = time.monotonic()
+    if risk is None:
+        risk = classify(request["argv"])
+    now = deps.now()
+    result: dict[str, Any] = {"schema": RES_SCHEMA, "id": rid, "risk": risk_summary(risk)}
+    try:
+        append_audit(settings, {"event": "request", **_audit_common(request, risk, now)})
+    except OSError as exc:
+        result.update(ok=False, executed=False, error="audit_failed:" + type(exc).__name__)
+        return result
+
+    # 红队第 5 轮 critical：执行前把 argv[0] 换成 broker 自己解析出的可信绝对路径。
+    # 解析不出来（含 `/usr/bin/../tmp/id` 这类穿越）就拒绝，且不触发备份——
+    # 这条请求根本不会执行，备份没有意义。
+    exec_argv = secure_argv(request["argv"])
+    if exec_argv is None:
+        result.update(ok=False, executed=False, error="untrusted_argv0")
+        result["total_duration_s"] = round(time.monotonic() - started, 3)
+        return result
+
+    if risk.level == "high":
+        try:
+            backup = deps.backup(risk.profile, settings)
+        except Exception as exc:  # noqa: BLE001 - a crashing backup must never allow execution
+            result.update(ok=False, executed=False, error="backup_failed:" + type(exc).__name__)
+            return result
+        result["backup"] = backup.as_dict()
+        if not backup.ok:
+            result.update(ok=False, executed=False, error="backup_failed:" + str(backup.error or "unknown"))
+            return result
+        if not backup.remote:
+            result.update(ok=False, executed=False, error="backup_failed:no_remote")
+            return result
+        # 纵深防御：回执档位必须等于本次请求的档位（config 备份不能顶 full 请求）。
+        if backup.profile != risk.profile:
+            result.update(ok=False, executed=False, error="backup_failed:profile_mismatch")
+            return result
+        try:
+            document = handoff_markdown(
+                request=request,
+                risk=risk,
+                backup=backup,
+                git_head=deps.git_head(settings),
+                host=deps.hostname(),
+                kernel=deps.kernel(),
+                now=now,
+            )
+            handoff_path = _write_handoff_file(document, rid, settings)
+        except Exception as exc:  # noqa: BLE001 - no document means no execution
+            result.update(ok=False, executed=False, error="handoff_failed:" + type(exc).__name__)
+            return result
+        try:
+            try:
+                upload = deps.upload(handoff_path, backup.remote, settings)
+            except Exception as exc:  # noqa: BLE001 - same rule for the handoff document
+                upload = UploadOutcome(ok=False, error="exception:" + type(exc).__name__)
+        finally:
+            handoff_path.unlink(missing_ok=True)
+            try:
+                handoff_path.parent.rmdir()
+            except OSError:
+                pass
+        result["handoff"] = upload.as_dict()
+        if not upload.ok:
+            result.update(ok=False, executed=False, error="handoff_failed:" + str(upload.error or "unknown"))
+            return result
+
+    try:
+        outcome = deps.execute(
+            exec_argv, float(request.get("timeout_s", DEFAULT_COMMAND_TIMEOUT_S)), settings
+        )
+    except Exception as exc:  # noqa: BLE001 - report, never lose the receipt
+        result.update(ok=False, executed=False, error="exec_failed:" + type(exc).__name__)
+        return result
+    stdout = outcome.stdout or ""
+    stderr = outcome.stderr or ""
+    spawn_failed = bool(outcome.error and outcome.error.startswith("spawn_failed"))
+    result.update(
+        executed=not spawn_failed,
+        rc=outcome.rc,
+        stdout=stdout[-STREAM_CAP:],
+        stderr=stderr[-STREAM_CAP:],
+        stdout_truncated=len(stdout) > STREAM_CAP,
+        stderr_truncated=len(stderr) > STREAM_CAP,
+        duration_s=outcome.duration_s,
+    )
+    if outcome.timed_out:
+        result.update(ok=False, error="timeout")
+    elif outcome.error:
+        result.update(ok=False, error=outcome.error)
+    elif outcome.rc != 0:
+        result.update(ok=False, error=f"exit_{outcome.rc}")
+    else:
+        result["ok"] = True
+    result["total_duration_s"] = round(time.monotonic() - started, 3)
+    return result
+
+
+def process_one(path: Path, *, settings: Settings, deps: Deps) -> dict[str, Any]:
+    rid = path.stem if ID_RE.match(path.stem) else None
+    uid, gid = owner_ids(settings)
+    raw, read_error = _read_bounded(path, uid=uid)
+    request, error = (
+        (None, read_error) if read_error is not None else validate_request(path, raw, uid)
+    )
+    path.unlink(missing_ok=True)
+    if request is None or error is not None:
+        request_id = request["id"] if request else rid
+        result = {
+            "schema": RES_SCHEMA,
+            "id": request_id,
+            "ok": False,
+            "executed": False,
+            "error": "rejected:" + str(error),
+        }
+        if request_id:
+            write_result(request_id, result, gid, settings.results)
+        try:
+            append_audit(
+                settings,
+                {
+                    "ts": deps.now().isoformat(),
+                    "event": "rejected",
+                    "id": request_id,
+                    "error": "rejected:" + str(error),
+                },
+            )
+        except OSError:
+            pass
+        return result
+    assert rid is not None
+    risk = classify(request["argv"])
+    result = handle_request(request, settings=settings, deps=deps, risk=risk)
+    write_result(rid, result, gid, settings.results)
+    try:
+        append_audit(
+            settings,
+            {
+                "event": "result",
+                **_audit_common(request, risk, deps.now()),
+                "ok": result.get("ok"),
+                "executed": result.get("executed"),
+                "rc": result.get("rc"),
+                "duration_s": result.get("duration_s"),
+                "error": result.get("error"),
+                "backup": result.get("backup"),
+                "handoff": result.get("handoff"),
+                "stdout_bytes": len(str(result.get("stdout") or "")),
+                "stderr_bytes": len(str(result.get("stderr") or "")),
+            },
+        )
+    except OSError:
+        pass  # the command already ran; audit failure must not rewrite its receipt
+    return result
+
+
+def prune(settings: Settings) -> None:
+    files = sorted(settings.results.glob("*.json"), key=lambda item: item.stat().st_mtime)
+    for old in files[: max(0, len(files) - settings.keep_results)]:
+        old.unlink(missing_ok=True)
+
+
+def drain(settings: Settings | None = None, deps: Deps | None = None) -> int:
+    settings = settings or settings_from_env()
+    deps = deps or default_deps()
+    settings.lock.parent.mkdir(parents=True, exist_ok=True)
+    handled = 0
+    with open(settings.lock, "a+", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        while True:
+            pending = sorted(
+                path for path in settings.queue.glob("*.json") if not path.name.startswith(".")
+            )
+            if not pending:
+                break
+            for path in pending:
+                process_one(path, settings=settings, deps=deps)
+                handled += 1
+        prune(settings)
+    return handled
+
+
+def main() -> int:
+    drain()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

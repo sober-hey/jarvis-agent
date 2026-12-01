@@ -12,6 +12,8 @@ from __future__ import annotations
 import heapq
 import itertools
 import json
+import logging
+import re
 import shutil
 import subprocess
 import sys
@@ -19,6 +21,10 @@ import threading
 import time
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+
+import process_runner
+
+_LOG = logging.getLogger(__name__)
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, cast
@@ -91,6 +97,22 @@ def _finished(
     model: str = "",
 ) -> TaskResult:
     return TaskResult(message.task_id, status, output, error, time.monotonic() - started, model)
+
+
+# Diagnostics travel into daemon logs and distillation checkpoints, so they are
+# bounded and stripped of absolute paths and credential-shaped tokens; provider
+# text is never echoed verbatim.
+_SECRET_SHAPE = re.compile(r"\b(?:sk|pk|rk)-[A-Za-z0-9_\-]{8,}")
+_PATH_SHAPE = re.compile(r"(?:/[\w.@%+\-]+){2,}/?")
+
+
+def safe_error_text(exc: BaseException, *, limit: int = 200) -> str:
+    """Exception type plus a short message, without paths or credentials."""
+    detail = " ".join(str(exc).split())
+    detail = _SECRET_SHAPE.sub("<redacted>", detail)
+    detail = _PATH_SHAPE.sub("<path>", detail)[:limit]
+    name = type(exc).__name__
+    return f"{name}: {detail}" if detail else name
 
 
 class ModelApiExecutor(AgentEndpoint):
@@ -188,13 +210,15 @@ class ModelApiExecutor(AgentEndpoint):
                 return _finished(message, "failed", started, model=model, error=output)
             # execute_task intentionally does not expose transport usage.
             return _finished(message, "completed", started, output=output, model=model)
-        except Exception:
+        except Exception as exc:
+            # The reason is bounded and sanitized (no paths/credentials) so the
+            # caller's log names the actual failure instead of a bare type.
             return _finished(
                 message,
                 "failed",
                 started,
                 model=model,
-                error="Model route unavailable or execution failed; no retry performed",
+                error="Model route unavailable: " + safe_error_text(exc),
             )
 
 
@@ -333,7 +357,12 @@ class LocalScriptExecutor(_ProcessExecutor):
 
 class TaskScheduler:
     def __init__(
-        self, data_root: Path, model_registry: ModelRegistry, max_concurrent: int = 4
+        self,
+        data_root: Path,
+        model_registry: ModelRegistry,
+        max_concurrent: int = 4,
+        *,
+        isolate_attempts: bool = False,
     ) -> None:
         self.data_root = Path(data_root).expanduser()
         self.data_root.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -342,6 +371,10 @@ class TaskScheduler:
         self._schedule_lock = threading.Lock()
         self._pool: ThreadPoolExecutor | None = None
         self._active: dict[str, Future[TaskResult]] = {}
+        # Workers that blew their deadline but cannot be killed. The slot stays
+        # held on purpose (no over-subscription), but the stall must be visible
+        # instead of silently freezing every later dispatch.
+        self._overdue: set[str] = set()
         self._started: dict[str, float] = {}
         self._ended: dict[str, float] = {}
         self._messages: dict[str, TaskMessage] = {}
@@ -356,6 +389,9 @@ class TaskScheduler:
         self._closed = False
         self._max_concurrent = 4
         self.max_concurrent = max_concurrent
+        # A thread cannot be killed: run each attempt in a child process so the
+        # deadline is enforceable and the concurrency slot comes back.
+        self.isolate_attempts = isolate_attempts
         self.model_executor = ModelApiExecutor(self.data_root, model_registry)
         self.executors: dict[ExecutorType, AgentEndpoint] = {
             ExecutorType.MODEL_API: self.model_executor,
@@ -499,6 +535,10 @@ class TaskScheduler:
 
     def _reap(self) -> None:
         now = time.monotonic()
+        for task_id in list(self._overdue):
+            future = self._active.get(task_id)
+            if future is None or future.done():
+                self._overdue.discard(task_id)
         for task_id, future in list(self._active.items()):
             message = self._messages[task_id]
             started = self._started.get(task_id)
@@ -542,6 +582,16 @@ class TaskScheduler:
                         error="Deadline exceeded; worker may still run; no retry performed",
                     )
                 )
+                if task_id not in self._overdue:
+                    self._overdue.add(task_id)
+                    _LOG.error(
+                        "task_worker_overdue task=%s elapsed_s=%.1f limit_s=%.1f overdue=%d/%d",
+                        task_id,
+                        elapsed,
+                        message.timeout_seconds,
+                        len(self._overdue),
+                        self.max_concurrent,
+                    )
 
     def _promote(self) -> None:
         # Iterate to propagate failure transitively even with forward dependencies.
@@ -581,6 +631,35 @@ class TaskScheduler:
             with self._lock:
                 self._ended[message.task_id] = time.monotonic()
 
+    def _run_isolated(self, message: TaskMessage) -> TaskResult:
+        """Run one attempt in a killable child process.
+
+        The deadline becomes real: a hung executor is terminated instead of
+        holding the slot forever (Python cannot kill a thread).
+        """
+        budget = max(1.0, float(message.timeout_seconds))
+        with self._lock:
+            self._started[message.task_id] = time.monotonic()
+        outcome = process_runner.run_isolated(self._run, (message,), timeout_s=budget)
+        with self._lock:
+            self._ended[message.task_id] = time.monotonic()
+        if outcome.status == "ok" and isinstance(outcome.payload, TaskResult):
+            return outcome.payload
+        if outcome.status == "timeout":
+            return TaskResult(
+                message.task_id,
+                "timeout",
+                duration_seconds=budget,
+                error="Deadline exceeded; worker process killed; no retry performed",
+            )
+        if outcome.status == "unsupported":  # no fork on this platform
+            return self._run(message)
+        return TaskResult(
+            message.task_id,
+            "failed",
+            error=f"Executor failed: {outcome.error}"[:200],
+        )
+
     def schedule(self, *, block: bool = True) -> None:
         """Drain runnable work; return if only unresolved dependencies remain.
 
@@ -606,7 +685,8 @@ class TaskScheduler:
                             self._pool = ThreadPoolExecutor(
                                 max_workers=self.max_concurrent, thread_name_prefix="jarvis-agent"
                             )
-                        self._active[task_id] = self._pool.submit(self._run, message)
+                        runner = self._run_isolated if self.isolate_attempts else self._run
+                        self._active[task_id] = self._pool.submit(runner, message)
                     # Logically timed-out workers retain slots, but a blocking
                     # caller must still regain control at the task deadline.
                     futures = [
@@ -732,6 +812,7 @@ class TaskScheduler:
             return {
                 "pending": len(self._pending),
                 "running": len(self._active),
+                "overdue": len(self._overdue),
                 "ready": len(self._ready_ids),
                 "blocked": len(self._pending) - len(self._ready_ids),
                 "cancellation_requested": len(self._cancel_requested & self._active.keys()),
@@ -758,3 +839,64 @@ class TaskScheduler:
 
     def __exit__(self, *args: object) -> None:
         self.shutdown()
+
+
+# ---------------------------------------------------------------- pure helpers
+# F4.2 / S4.2.2：从 TaskScheduler 抽出的纯函数（不读写库、不接线 daemon）。
+# 供 coord.db 依赖图与执行侧复用；不改变 TaskScheduler 现有行为。
+
+_FAILURE_STATES = frozenset({"failed", "unknown", "cancelled", "canceled"})
+
+
+def resolve_ready(statuses: dict[str, str], deps: dict[str, list[str]]) -> tuple[set[str], set[str]]:
+    """返回 (可放行任务集, 因上游失败被判失败的任务集)。
+
+    纯函数：``statuses[node] == 'completed'`` 视为成功；上游处于
+    ``{failed,unknown,cancelled}`` 则下游落失败集；所有上游 completed 则放行。
+    """
+    ready: set[str] = set()
+    failed: set[str] = set()
+    for node, ups in deps.items():
+        bad = [u for u in ups if statuses.get(u) in _FAILURE_STATES]
+        if bad:
+            failed.add(node)
+            continue
+        if all(statuses.get(u) == "completed" for u in ups):
+            ready.add(node)
+    return ready, failed
+
+
+def detect_cycle(nodes: list[str], deps: dict[str, list[str]]) -> list[str] | None:
+    """DFS 三色标记；有环返回环路（首尾相同的节点序列），无环返回 None。"""
+    WHITE, GREY, BLACK = 0, 1, 2
+    color: dict[str, int] = {node: WHITE for node in nodes}
+    stack: list[str] = []
+    path_nodes: list[str] = []
+
+    def visit(node: str) -> list[str] | None:
+        color[node] = GREY
+        stack.append(node)
+        for up in deps.get(node, []):
+            if up not in color:
+                color[up] = WHITE
+                if up not in deps:
+                    deps.setdefault(up, [])
+            if color.get(up) == GREY:
+                # 找到环：从 up 在栈中的位置截到末尾
+                idx = stack.index(up)
+                return stack[idx:] + [up]
+            if color.get(up) == WHITE:
+                found = visit(up)
+                if found is not None:
+                    return found
+        stack.pop()
+        color[node] = BLACK
+        return None
+
+    for node in list(color):
+        if color.get(node) == WHITE:
+            found = visit(node)
+            if found is not None:
+                return found
+    _ = path_nodes
+    return None

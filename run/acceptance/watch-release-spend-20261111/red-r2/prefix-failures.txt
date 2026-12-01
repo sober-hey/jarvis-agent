@@ -1,0 +1,1184 @@
+.............................................F.......................... [ 69%]
+...FF.F.F...F.FF.FFFF..FFFFF [ 97%]
+FF.                                                                      [100%]
+=================================== FAILURES ===================================
+_____________ SpendApprove.test_challenge_payload_matches_contract _____________
+
+self = <packaging.test_spend_ledger.SpendApprove testMethod=test_challenge_payload_matches_contract>
+
+    def test_challenge_payload_matches_contract(self) -> None:
+        att = self.enroll_phone()
+        view = self.create()
+        sl = _module()
+        status, body, _ = self.call("POST", "/v1/spend/requests/%s/challenge" % view["spend_id"],
+                                    token=self.phone_token)
+        self.assertEqual(status, 200, body)
+        payload = json.loads(body)
+        self.assertRegex(payload["challenge_id"], r"^chl-[0-9a-f]{32}$")
+        self.assertRegex(payload["expires_at"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+        # the decoded b64 is exactly the JCS canonicalization of the object
+        decoded = _b64url_dec(payload["sign_payload_b64"])
+        self.assertEqual(decoded, sl.canonicalize(payload["sign_payload"]))
+        inner = payload["sign_payload"]
+        self.assertEqual(inner["v"], 1)
+        self.assertEqual(inner["action"], "jarvis.spend.approve")
+        self.assertEqual(inner["spend_id"], view["spend_id"])
+        self.assertEqual(inner["revision"], 1)
+        self.assertEqual(inner["amount_cents"], 2990)
+        self.assertEqual(inner["currency"], "CNY")
+        self.assertEqual(inner["payee_name"], "商户甲测试XYZ")
+        # the whole payee target is bound, not just the display name:
+        # sha256(NFC(name) + US + NFC(platform) + US + account_hint)
+        expected_payee = hashlib.sha256(
+            (unicodedata.normalize("NFC", "商户甲测试XYZ") + "\x1f"
+             + unicodedata.normalize("NFC", "alipay") + "\x1f"
+             + "6789").encode("utf-8")).hexdigest()
+>       self.assertEqual(inner["payee_sha256"], expected_payee)
+                         ^^^^^^^^^^^^^^^^^^^^^
+E       KeyError: 'payee_sha256'
+
+test_spend_ledger.py:1088: KeyError
+----------------------------- Captured stderr call -----------------------------
+2026-11-12T15:48:20 device=phone-1 route=spend_enroll_challenge status=200 ms=2
+2026-11-12T15:48:20 device=phone-1 route=spend_enroll status=200 ms=0
+2026-11-12T15:48:20 device=phone-1 route=spend_challenge status=200 ms=1
+___ SpendR3SecureFiles.test_chmod_failure_fails_closed_and_closes_connection ___
+
+self = <packaging.test_spend_ledger.SpendR3SecureFiles testMethod=test_chmod_failure_fails_closed_and_closes_connection>
+
+    def test_chmod_failure_fails_closed_and_closes_connection(self) -> None:
+        sl = _module()
+        ledger = self.ledger()
+        self.create()  # store initialized, connection cached
+    
+        def denied(fd, mode):
+            raise PermissionError("fchmod denied")
+    
+        restore = self._patch_fchmod(denied)
+        try:
+>           with self.assertRaises(sl.SpendError) as ctx:
+                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E           AssertionError: SpendError not raised
+
+test_spend_ledger.py:1806: AssertionError
+____________ SpendR3SecureFiles.test_loose_permissions_fail_closed _____________
+
+self = <packaging.test_spend_ledger.SpendR3SecureFiles testMethod=test_loose_permissions_fail_closed>
+
+    def test_loose_permissions_fail_closed(self) -> None:
+        sl = _module()
+        ledger = self.ledger()
+        self.create()
+        # the database file is externally loosened to 0644 and fchmod is
+        # made a silent no-op: only the pre/post-fchmod verification on
+        # the verified descriptor catches it
+        os.chmod(self.db_path, 0o644)
+        restore = self._patch_fchmod(lambda fd, mode: None)
+        try:
+>           with self.assertRaises(sl.SpendError) as ctx:
+                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E           AssertionError: SpendError not raised
+
+test_spend_ledger.py:1828: AssertionError
+_ SpendR3ExecutionWindow.test_attempt_insert_failure_rolls_back_the_whole_approval _
+
+self = <packaging.test_spend_ledger.SpendR3ExecutionWindow testMethod=test_attempt_insert_failure_rolls_back_the_whole_approval>
+
+    def test_attempt_insert_failure_rolls_back_the_whole_approval(self) -> None:
+        # R2 rework: the attempt insert now lives inside the approval
+        # transaction, so a crash at that exact point rolls the whole
+        # decision back - the request stays pending, the challenge stays
+        # unused - and the verbatim retry approves and settles end to end.
+        att = self.enroll_phone()
+        executor = RecordingExecutor("charged")
+        self.gateway.spend._executor = executor
+        view = self.create()
+        decision = self._approve_body(view, att)
+        path = "/v1/spend/requests/%s/decision" % view["spend_id"]
+        ledger = self.ledger()
+        conn = ledger._conn
+        assert conn is not None
+        armed = {"yes": True}
+    
+        class ConnProxy:
+            def execute(self, sql, args=()):
+                if armed["yes"] and "INSERT INTO execution_attempts" in sql:
+                    armed["yes"] = False
+                    raise sqlite3.OperationalError("injected attempt crash")
+                return conn.execute(sql, args)
+    
+        ledger._conn = ConnProxy()
+        try:
+            status, body_out, _ = self.call("POST", path, decision,
+                                            token=self.phone_token)
+        finally:
+            ledger._conn = conn
+        self.assertEqual(status, 503, body_out)
+        # the attempt insert precedes the executor: no attempt, no payment
+        self.assertEqual(executor.calls, [])
+        # nothing landed at all: still pending, nothing reserved
+        detail = self.detail(view["spend_id"])
+>       self.assertEqual(detail["state"], "pending")
+E       AssertionError: 'reserved' != 'pending'
+E       - reserved
+E       + pending
+
+test_spend_ledger.py:2027: AssertionError
+----------------------------- Captured stderr call -----------------------------
+2026-11-12T15:48:36 device=phone-1 route=spend_enroll_challenge status=200 ms=1
+2026-11-12T15:48:36 device=phone-1 route=spend_enroll status=200 ms=0
+2026-11-12T15:48:36 device=phone-1 route=spend_challenge status=200 ms=0
+2026-11-12T15:48:36 device=phone-1 route=spend_decision status=503 ms=0
+2026-11-12T15:48:36 device=phone-1 route=spend_read status=200 ms=0
+_ SpendR3ExecutionWindow.test_crash_after_payment_reconciles_only_after_lease_expiry _
+
+self = <packaging.test_spend_ledger.SpendR3ExecutionWindow testMethod=test_crash_after_payment_reconciles_only_after_lease_expiry>
+
+    def test_crash_after_payment_reconciles_only_after_lease_expiry(self) -> None:
+        att = self.enroll_phone()
+        executor = RecordingExecutor("charged")
+        self.gateway.spend._executor = executor
+        view = self.create()
+        decision = self._approve_body(view, att)
+        path = "/v1/spend/requests/%s/decision" % view["spend_id"]
+        restore = self._inject_settlement_failure()
+        try:
+            status, body_out, _ = self.call("POST", path, decision,
+                                            token=self.phone_token)
+        finally:
+            restore()
+        # the payment ran but the result never landed: the caller gets 503
+        self.assertEqual(status, 503, body_out)
+        self.assertEqual(len(executor.calls), 1)
+        # replay while the attempt lease is still live: the executor may
+        # simply still be running, so the original receipt (reserved,
+        # execution pending) is returned unchanged and nothing re-runs
+        status, body_out, _ = self.call("POST", path, decision,
+                                        token=self.phone_token)
+        self.assertEqual(status, 200, body_out)
+        receipt = json.loads(body_out)
+        self.assertTrue(receipt["replayed"])
+>       self.assertEqual(receipt["state"], "reserved")
+E       AssertionError: 'charge_unknown' != 'reserved'
+E       - charge_unknown
+E       + reserved
+
+test_spend_ledger.py:1962: AssertionError
+----------------------------- Captured stderr call -----------------------------
+2026-11-12T15:48:37 device=phone-1 route=spend_enroll_challenge status=200 ms=1
+2026-11-12T15:48:37 device=phone-1 route=spend_enroll status=200 ms=0
+2026-11-12T15:48:37 device=phone-1 route=spend_challenge status=200 ms=0
+2026-11-12T15:48:37 device=phone-1 route=spend_decision status=503 ms=0
+2026-11-12T15:48:37 device=phone-1 route=spend_decision status=200 ms=0
+_ SpendFloatCanonicalization.test_non_integer_numbers_are_rejected (value=2.9802322387695312e-08) _
+
+self = <packaging.test_spend_ledger.SpendFloatCanonicalization testMethod=test_non_integer_numbers_are_rejected>
+
+    def test_non_integer_numbers_are_rejected(self) -> None:
+        sl = _module()
+        # the two cases named by the finding, plus the removed corpus
+        # 'values' vector numbers and other tricky doubles
+        for bad in (2 ** -25, 1e21, 4.5, 0.002, 1e30, 1e-27,
+                    333333333.3333333, 56.0, 100.0, -0.0,
+                    float(2 ** 53), 9007199254740994.0):
+            with self.subTest(value=bad):
+>               self.assertRaises(sl.CanonicalizationError, sl.canonicalize, bad)
+E               AssertionError: CanonicalizationError not raised by canonicalize
+
+test_spend_ledger.py:2102: AssertionError
+_ SpendFloatCanonicalization.test_non_integer_numbers_are_rejected (value=1e+21) _
+
+self = <packaging.test_spend_ledger.SpendFloatCanonicalization testMethod=test_non_integer_numbers_are_rejected>
+
+    def test_non_integer_numbers_are_rejected(self) -> None:
+        sl = _module()
+        # the two cases named by the finding, plus the removed corpus
+        # 'values' vector numbers and other tricky doubles
+        for bad in (2 ** -25, 1e21, 4.5, 0.002, 1e30, 1e-27,
+                    333333333.3333333, 56.0, 100.0, -0.0,
+                    float(2 ** 53), 9007199254740994.0):
+            with self.subTest(value=bad):
+>               self.assertRaises(sl.CanonicalizationError, sl.canonicalize, bad)
+E               AssertionError: CanonicalizationError not raised by canonicalize
+
+test_spend_ledger.py:2102: AssertionError
+_ SpendFloatCanonicalization.test_non_integer_numbers_are_rejected (value=4.5) _
+
+self = <packaging.test_spend_ledger.SpendFloatCanonicalization testMethod=test_non_integer_numbers_are_rejected>
+
+    def test_non_integer_numbers_are_rejected(self) -> None:
+        sl = _module()
+        # the two cases named by the finding, plus the removed corpus
+        # 'values' vector numbers and other tricky doubles
+        for bad in (2 ** -25, 1e21, 4.5, 0.002, 1e30, 1e-27,
+                    333333333.3333333, 56.0, 100.0, -0.0,
+                    float(2 ** 53), 9007199254740994.0):
+            with self.subTest(value=bad):
+>               self.assertRaises(sl.CanonicalizationError, sl.canonicalize, bad)
+E               AssertionError: CanonicalizationError not raised by canonicalize
+
+test_spend_ledger.py:2102: AssertionError
+_ SpendFloatCanonicalization.test_non_integer_numbers_are_rejected (value=0.002) _
+
+self = <packaging.test_spend_ledger.SpendFloatCanonicalization testMethod=test_non_integer_numbers_are_rejected>
+
+    def test_non_integer_numbers_are_rejected(self) -> None:
+        sl = _module()
+        # the two cases named by the finding, plus the removed corpus
+        # 'values' vector numbers and other tricky doubles
+        for bad in (2 ** -25, 1e21, 4.5, 0.002, 1e30, 1e-27,
+                    333333333.3333333, 56.0, 100.0, -0.0,
+                    float(2 ** 53), 9007199254740994.0):
+            with self.subTest(value=bad):
+>               self.assertRaises(sl.CanonicalizationError, sl.canonicalize, bad)
+E               AssertionError: CanonicalizationError not raised by canonicalize
+
+test_spend_ledger.py:2102: AssertionError
+_ SpendFloatCanonicalization.test_non_integer_numbers_are_rejected (value=1e+30) _
+
+self = <packaging.test_spend_ledger.SpendFloatCanonicalization testMethod=test_non_integer_numbers_are_rejected>
+
+    def test_non_integer_numbers_are_rejected(self) -> None:
+        sl = _module()
+        # the two cases named by the finding, plus the removed corpus
+        # 'values' vector numbers and other tricky doubles
+        for bad in (2 ** -25, 1e21, 4.5, 0.002, 1e30, 1e-27,
+                    333333333.3333333, 56.0, 100.0, -0.0,
+                    float(2 ** 53), 9007199254740994.0):
+            with self.subTest(value=bad):
+>               self.assertRaises(sl.CanonicalizationError, sl.canonicalize, bad)
+E               AssertionError: CanonicalizationError not raised by canonicalize
+
+test_spend_ledger.py:2102: AssertionError
+_ SpendFloatCanonicalization.test_non_integer_numbers_are_rejected (value=1e-27) _
+
+self = <packaging.test_spend_ledger.SpendFloatCanonicalization testMethod=test_non_integer_numbers_are_rejected>
+
+    def test_non_integer_numbers_are_rejected(self) -> None:
+        sl = _module()
+        # the two cases named by the finding, plus the removed corpus
+        # 'values' vector numbers and other tricky doubles
+        for bad in (2 ** -25, 1e21, 4.5, 0.002, 1e30, 1e-27,
+                    333333333.3333333, 56.0, 100.0, -0.0,
+                    float(2 ** 53), 9007199254740994.0):
+            with self.subTest(value=bad):
+>               self.assertRaises(sl.CanonicalizationError, sl.canonicalize, bad)
+E               AssertionError: CanonicalizationError not raised by canonicalize
+
+test_spend_ledger.py:2102: AssertionError
+_ SpendFloatCanonicalization.test_non_integer_numbers_are_rejected (value=333333333.3333333) _
+
+self = <packaging.test_spend_ledger.SpendFloatCanonicalization testMethod=test_non_integer_numbers_are_rejected>
+
+    def test_non_integer_numbers_are_rejected(self) -> None:
+        sl = _module()
+        # the two cases named by the finding, plus the removed corpus
+        # 'values' vector numbers and other tricky doubles
+        for bad in (2 ** -25, 1e21, 4.5, 0.002, 1e30, 1e-27,
+                    333333333.3333333, 56.0, 100.0, -0.0,
+                    float(2 ** 53), 9007199254740994.0):
+            with self.subTest(value=bad):
+>               self.assertRaises(sl.CanonicalizationError, sl.canonicalize, bad)
+E               AssertionError: CanonicalizationError not raised by canonicalize
+
+test_spend_ledger.py:2102: AssertionError
+_ SpendFloatCanonicalization.test_non_integer_numbers_are_rejected (value=56.0) _
+
+self = <packaging.test_spend_ledger.SpendFloatCanonicalization testMethod=test_non_integer_numbers_are_rejected>
+
+    def test_non_integer_numbers_are_rejected(self) -> None:
+        sl = _module()
+        # the two cases named by the finding, plus the removed corpus
+        # 'values' vector numbers and other tricky doubles
+        for bad in (2 ** -25, 1e21, 4.5, 0.002, 1e30, 1e-27,
+                    333333333.3333333, 56.0, 100.0, -0.0,
+                    float(2 ** 53), 9007199254740994.0):
+            with self.subTest(value=bad):
+>               self.assertRaises(sl.CanonicalizationError, sl.canonicalize, bad)
+E               AssertionError: CanonicalizationError not raised by canonicalize
+
+test_spend_ledger.py:2102: AssertionError
+_ SpendFloatCanonicalization.test_non_integer_numbers_are_rejected (value=100.0) _
+
+self = <packaging.test_spend_ledger.SpendFloatCanonicalization testMethod=test_non_integer_numbers_are_rejected>
+
+    def test_non_integer_numbers_are_rejected(self) -> None:
+        sl = _module()
+        # the two cases named by the finding, plus the removed corpus
+        # 'values' vector numbers and other tricky doubles
+        for bad in (2 ** -25, 1e21, 4.5, 0.002, 1e30, 1e-27,
+                    333333333.3333333, 56.0, 100.0, -0.0,
+                    float(2 ** 53), 9007199254740994.0):
+            with self.subTest(value=bad):
+>               self.assertRaises(sl.CanonicalizationError, sl.canonicalize, bad)
+E               AssertionError: CanonicalizationError not raised by canonicalize
+
+test_spend_ledger.py:2102: AssertionError
+_ SpendFloatCanonicalization.test_non_integer_numbers_are_rejected (value=-0.0) _
+
+self = <packaging.test_spend_ledger.SpendFloatCanonicalization testMethod=test_non_integer_numbers_are_rejected>
+
+    def test_non_integer_numbers_are_rejected(self) -> None:
+        sl = _module()
+        # the two cases named by the finding, plus the removed corpus
+        # 'values' vector numbers and other tricky doubles
+        for bad in (2 ** -25, 1e21, 4.5, 0.002, 1e30, 1e-27,
+                    333333333.3333333, 56.0, 100.0, -0.0,
+                    float(2 ** 53), 9007199254740994.0):
+            with self.subTest(value=bad):
+>               self.assertRaises(sl.CanonicalizationError, sl.canonicalize, bad)
+E               AssertionError: CanonicalizationError not raised by canonicalize
+
+test_spend_ledger.py:2102: AssertionError
+_ SpendFloatCanonicalization.test_non_integer_numbers_are_rejected (value=9007199254740992.0) _
+
+self = <packaging.test_spend_ledger.SpendFloatCanonicalization testMethod=test_non_integer_numbers_are_rejected>
+
+    def test_non_integer_numbers_are_rejected(self) -> None:
+        sl = _module()
+        # the two cases named by the finding, plus the removed corpus
+        # 'values' vector numbers and other tricky doubles
+        for bad in (2 ** -25, 1e21, 4.5, 0.002, 1e30, 1e-27,
+                    333333333.3333333, 56.0, 100.0, -0.0,
+                    float(2 ** 53), 9007199254740994.0):
+            with self.subTest(value=bad):
+>               self.assertRaises(sl.CanonicalizationError, sl.canonicalize, bad)
+E               AssertionError: CanonicalizationError not raised by canonicalize
+
+test_spend_ledger.py:2102: AssertionError
+_ SpendFloatCanonicalization.test_non_integer_numbers_are_rejected (value=9007199254740994.0) _
+
+self = <packaging.test_spend_ledger.SpendFloatCanonicalization testMethod=test_non_integer_numbers_are_rejected>
+
+    def test_non_integer_numbers_are_rejected(self) -> None:
+        sl = _module()
+        # the two cases named by the finding, plus the removed corpus
+        # 'values' vector numbers and other tricky doubles
+        for bad in (2 ** -25, 1e21, 4.5, 0.002, 1e30, 1e-27,
+                    333333333.3333333, 56.0, 100.0, -0.0,
+                    float(2 ** 53), 9007199254740994.0):
+            with self.subTest(value=bad):
+>               self.assertRaises(sl.CanonicalizationError, sl.canonicalize, bad)
+E               AssertionError: CanonicalizationError not raised by canonicalize
+
+test_spend_ledger.py:2102: AssertionError
+_ SpendFloatCanonicalization.test_non_integer_numbers_are_rejected (value={'x': 1.5}) _
+
+self = <packaging.test_spend_ledger.SpendFloatCanonicalization testMethod=test_non_integer_numbers_are_rejected>
+
+    def test_non_integer_numbers_are_rejected(self) -> None:
+        sl = _module()
+        # the two cases named by the finding, plus the removed corpus
+        # 'values' vector numbers and other tricky doubles
+        for bad in (2 ** -25, 1e21, 4.5, 0.002, 1e30, 1e-27,
+                    333333333.3333333, 56.0, 100.0, -0.0,
+                    float(2 ** 53), 9007199254740994.0):
+            with self.subTest(value=bad):
+                self.assertRaises(sl.CanonicalizationError, sl.canonicalize, bad)
+        for nested in ({"x": 1.5}, [0.1], {"a": [2 ** -25]},
+                       {"1": 56.0}, [{"deep": [1e21]}]):
+            with self.subTest(value=nested):
+>               self.assertRaises(sl.CanonicalizationError, sl.canonicalize, nested)
+E               AssertionError: CanonicalizationError not raised by canonicalize
+
+test_spend_ledger.py:2106: AssertionError
+_ SpendFloatCanonicalization.test_non_integer_numbers_are_rejected (value=[0.1]) _
+
+self = <packaging.test_spend_ledger.SpendFloatCanonicalization testMethod=test_non_integer_numbers_are_rejected>
+
+    def test_non_integer_numbers_are_rejected(self) -> None:
+        sl = _module()
+        # the two cases named by the finding, plus the removed corpus
+        # 'values' vector numbers and other tricky doubles
+        for bad in (2 ** -25, 1e21, 4.5, 0.002, 1e30, 1e-27,
+                    333333333.3333333, 56.0, 100.0, -0.0,
+                    float(2 ** 53), 9007199254740994.0):
+            with self.subTest(value=bad):
+                self.assertRaises(sl.CanonicalizationError, sl.canonicalize, bad)
+        for nested in ({"x": 1.5}, [0.1], {"a": [2 ** -25]},
+                       {"1": 56.0}, [{"deep": [1e21]}]):
+            with self.subTest(value=nested):
+>               self.assertRaises(sl.CanonicalizationError, sl.canonicalize, nested)
+E               AssertionError: CanonicalizationError not raised by canonicalize
+
+test_spend_ledger.py:2106: AssertionError
+_ SpendFloatCanonicalization.test_non_integer_numbers_are_rejected (value={'a': [2.9802322387695312e-08]}) _
+
+self = <packaging.test_spend_ledger.SpendFloatCanonicalization testMethod=test_non_integer_numbers_are_rejected>
+
+    def test_non_integer_numbers_are_rejected(self) -> None:
+        sl = _module()
+        # the two cases named by the finding, plus the removed corpus
+        # 'values' vector numbers and other tricky doubles
+        for bad in (2 ** -25, 1e21, 4.5, 0.002, 1e30, 1e-27,
+                    333333333.3333333, 56.0, 100.0, -0.0,
+                    float(2 ** 53), 9007199254740994.0):
+            with self.subTest(value=bad):
+                self.assertRaises(sl.CanonicalizationError, sl.canonicalize, bad)
+        for nested in ({"x": 1.5}, [0.1], {"a": [2 ** -25]},
+                       {"1": 56.0}, [{"deep": [1e21]}]):
+            with self.subTest(value=nested):
+>               self.assertRaises(sl.CanonicalizationError, sl.canonicalize, nested)
+E               AssertionError: CanonicalizationError not raised by canonicalize
+
+test_spend_ledger.py:2106: AssertionError
+_ SpendFloatCanonicalization.test_non_integer_numbers_are_rejected (value={'1': 56.0}) _
+
+self = <packaging.test_spend_ledger.SpendFloatCanonicalization testMethod=test_non_integer_numbers_are_rejected>
+
+    def test_non_integer_numbers_are_rejected(self) -> None:
+        sl = _module()
+        # the two cases named by the finding, plus the removed corpus
+        # 'values' vector numbers and other tricky doubles
+        for bad in (2 ** -25, 1e21, 4.5, 0.002, 1e30, 1e-27,
+                    333333333.3333333, 56.0, 100.0, -0.0,
+                    float(2 ** 53), 9007199254740994.0):
+            with self.subTest(value=bad):
+                self.assertRaises(sl.CanonicalizationError, sl.canonicalize, bad)
+        for nested in ({"x": 1.5}, [0.1], {"a": [2 ** -25]},
+                       {"1": 56.0}, [{"deep": [1e21]}]):
+            with self.subTest(value=nested):
+>               self.assertRaises(sl.CanonicalizationError, sl.canonicalize, nested)
+E               AssertionError: CanonicalizationError not raised by canonicalize
+
+test_spend_ledger.py:2106: AssertionError
+_ SpendFloatCanonicalization.test_non_integer_numbers_are_rejected (value=[{'deep': [1e+21]}]) _
+
+self = <packaging.test_spend_ledger.SpendFloatCanonicalization testMethod=test_non_integer_numbers_are_rejected>
+
+    def test_non_integer_numbers_are_rejected(self) -> None:
+        sl = _module()
+        # the two cases named by the finding, plus the removed corpus
+        # 'values' vector numbers and other tricky doubles
+        for bad in (2 ** -25, 1e21, 4.5, 0.002, 1e30, 1e-27,
+                    333333333.3333333, 56.0, 100.0, -0.0,
+                    float(2 ** 53), 9007199254740994.0):
+            with self.subTest(value=bad):
+                self.assertRaises(sl.CanonicalizationError, sl.canonicalize, bad)
+        for nested in ({"x": 1.5}, [0.1], {"a": [2 ** -25]},
+                       {"1": 56.0}, [{"deep": [1e21]}]):
+            with self.subTest(value=nested):
+>               self.assertRaises(sl.CanonicalizationError, sl.canonicalize, nested)
+E               AssertionError: CanonicalizationError not raised by canonicalize
+
+test_spend_ledger.py:2106: AssertionError
+______ SpendSecureFileOrder.test_chmod_never_follows_a_symlinked_sidecar _______
+
+self = <packaging.test_spend_ledger.SpendSecureFileOrder testMethod=test_chmod_never_follows_a_symlinked_sidecar>
+
+    def test_chmod_never_follows_a_symlinked_sidecar(self) -> None:
+        sl = _module()
+        ledger = self.ledger()
+        self.create()
+        wal = Path(str(self.db_path) + "-wal")
+        self.assertTrue(wal.exists(), "WAL sidecar expected while connected")
+        real = Path(str(self.db_path) + "-wal.real")
+        os.rename(wal, real)
+        victim = Path(self.tmp) / "victim.bin"
+        victim.write_bytes(b"not the store " * 16)
+        os.chmod(victim, 0o644)
+        os.symlink(str(victim), wal)
+        try:
+            with self.assertRaises(sl.SpendError) as ctx:
+                ledger._secure_files()
+        finally:
+            if wal.is_symlink():
+                wal.unlink()
+            if real.exists() and not wal.exists():
+                os.rename(real, wal)
+        self.assertEqual((ctx.exception.status, ctx.exception.code),
+                         (503, "spend_unavailable"))
+        self.assertIsNone(ledger._conn)
+        # the victim outside the store was never chmodded through the link
+        mode = os.stat(victim).st_mode & 0o777
+>       self.assertEqual(mode, 0o644, oct(mode))
+E       AssertionError: 384 != 420 : 0o600
+
+test_spend_ledger.py:2155: AssertionError
+________ SpendNoProcessUmask.test_store_never_touches_the_process_umask ________
+
+self = <packaging.test_spend_ledger.SpendNoProcessUmask testMethod=test_store_never_touches_the_process_umask>
+
+    def test_store_never_touches_the_process_umask(self) -> None:
+        sl = _module()
+        real_umask = os.umask
+    
+        def forbidden(*args):
+            raise OSError("os.umask must never be called by the store")
+    
+        sl.os.umask = forbidden
+        try:
+>           view = self.create(amount=100)
+                   ^^^^^^^^^^^^^^^^^^^^^^^
+
+test_spend_ledger.py:2172: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+test_spend_ledger.py:419: in create
+    return self.ledger().create_request(
+spend_ledger.py:1058: in create_request
+    conn = self._connect()
+           ^^^^^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <spend_ledger.SpendLedger object at 0x1092b0110>
+
+    def _connect(self) -> sqlite3.Connection:
+        if self._conn is not None:
+            return self._conn
+        conn: sqlite3.Connection | None = None
+    
+        def _drop() -> None:
+            # A failed initialization must not leave a half-initialized
+            # connection behind: close it and keep the cache empty.
+            if conn is not None:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+    
+        try:
+            self._check_dir()
+            self._check_file()
+            with _Umask077():
+                conn = sqlite3.connect(str(self.path), timeout=15.0,
+                                       check_same_thread=False, isolation_level=None)
+                conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA busy_timeout=15000")
+            self._secure_files()
+            self._init_schema(conn)
+            # Cache only after every PRAGMA and the schema initialization
+            # succeeded; the next call retries from scratch otherwise.
+            self._conn = conn
+            return conn
+        except SpendError:
+            _drop()
+            raise
+        except (sqlite3.Error, OSError):
+            _drop()
+>           raise _unavailable() from None
+E           spend_ledger.SpendError: spend_unavailable
+
+spend_ledger.py:816: SpendError
+___ SpendCertCriticalExtensions.test_nameconstraints_certificate_is_rejected ___
+
+self = <packaging.test_spend_ledger.SpendCertCriticalExtensions testMethod=test_nameconstraints_certificate_is_rejected>
+
+    def test_nameconstraints_certificate_is_rejected(self) -> None:
+        # NameConstraints is required-critical by RFC 5280 and is not
+        # implemented here: a certificate carrying it is refused outright.
+        att = FakeAttestation()
+        self.use_fake_root(att)
+        status, body, _ = self._enroll(att, chain_mode="intermediate",
+                                       intermediate_critical_ext="2.5.29.30")
+>       self.assertEqual(status, 403, body)
+E       AssertionError: 503 != 403 : b'{"error": "spend_unavailable", "code": "spend_unavailable"}'
+
+test_spend_ledger.py:2226: AssertionError
+----------------------------- Captured stderr call -----------------------------
+2026-11-12T15:48:40 device=phone-1 route=spend_enroll_challenge status=200 ms=1
+2026-11-12T15:48:40 device=phone-1 route=spend_enroll status=503 ms=0
+_ SpendCertCriticalExtensions.test_unknown_critical_extension_on_intermediate_is_rejected _
+
+self = <packaging.test_spend_ledger.SpendCertCriticalExtensions testMethod=test_unknown_critical_extension_on_intermediate_is_rejected>
+
+    def test_unknown_critical_extension_on_intermediate_is_rejected(self) -> None:
+        att = FakeAttestation()
+        self.use_fake_root(att)
+        status, body, _ = self._enroll(att, chain_mode="intermediate",
+                                       intermediate_critical_ext="1.2.3.4.5")
+>       self.assertEqual(status, 403, body)
+E       AssertionError: 200 != 403 : b'{"schema_version":1,"enrolled":true,"device_id":"phone-1","app_attest_key_id":"-m-6DT7MK8Rsw5j0P-K7EAmNgQKR7ShX0-Uuqm31ZaY"}'
+
+test_spend_ledger.py:2216: AssertionError
+----------------------------- Captured stderr call -----------------------------
+2026-11-12T15:48:41 device=phone-1 route=spend_enroll_challenge status=200 ms=1
+2026-11-12T15:48:41 device=phone-1 route=spend_enroll status=200 ms=0
+_ SpendCertCriticalExtensions.test_unknown_critical_extension_on_leaf_is_rejected _
+
+self = <packaging.test_spend_ledger.SpendCertCriticalExtensions testMethod=test_unknown_critical_extension_on_leaf_is_rejected>
+
+    def test_unknown_critical_extension_on_leaf_is_rejected(self) -> None:
+        att = FakeAttestation()
+        self.use_fake_root(att)
+        status, body, _ = self._enroll(att, leaf_critical_ext="1.2.3.4.5")
+>       self.assertEqual(status, 403, body)
+E       AssertionError: 200 != 403 : b'{"schema_version":1,"enrolled":true,"device_id":"phone-1","app_attest_key_id":"ZkttK8qVQOfu-Oi9bS74FfLyNZcnaL_nZS0FjXWN2_s"}'
+
+test_spend_ledger.py:2208: AssertionError
+----------------------------- Captured stderr call -----------------------------
+2026-11-12T15:48:42 device=phone-1 route=spend_enroll_challenge status=200 ms=1
+2026-11-12T15:48:42 device=phone-1 route=spend_enroll status=200 ms=0
+________ SpendBudgetFileHardening.test_budget_mode_must_be_exactly_0600 ________
+
+self = <packaging.test_spend_ledger.SpendBudgetFileHardening testMethod=test_budget_mode_must_be_exactly_0600>
+
+    def test_budget_mode_must_be_exactly_0600(self) -> None:
+        self.write_budget(50000, mode=0o400)
+        status, body, _ = self.call("GET", "/v1/spend/budget", token=self.token)
+>       self.assertEqual(status, 503, body)
+E       AssertionError: 200 != 503 : b'{"schema_version":1,"month":"2026-11","currency":"CNY","monthly_cap_cents":50000,"month_spent_cents":0,"month_reserved_cents":0,"month_remaining_cents":50000}'
+
+test_spend_ledger.py:2257: AssertionError
+----------------------------- Captured stderr call -----------------------------
+2026-11-12T15:48:43 device=watch-1 route=spend_read status=200 ms=1
+______ SpendBudgetFileHardening.test_hardlinked_budget_file_fails_closed _______
+
+self = <packaging.test_spend_ledger.SpendBudgetFileHardening testMethod=test_hardlinked_budget_file_fails_closed>
+
+    def test_hardlinked_budget_file_fails_closed(self) -> None:
+        self.create(amount=1)
+        extra = Path(str(self.budget_path) + ".link")
+        os.link(self.budget_path, extra)
+        try:
+            status, body, _ = self.call("GET", "/v1/spend/budget",
+                                        token=self.token)
+>           self.assertEqual(status, 503, body)
+E           AssertionError: 200 != 503 : b'{"schema_version":1,"month":"2026-11","currency":"CNY","monthly_cap_cents":50000,"month_spent_cents":0,"month_reserved_cents":0,"month_remaining_cents":50000}'
+
+test_spend_ledger.py:2250: AssertionError
+----------------------------- Captured stderr call -----------------------------
+2026-11-12T15:48:43 device=watch-1 route=spend_read status=200 ms=0
+_ SpendLedgerCursorTypes.test_cursor_field_types_are_validated (cursor={'a': '2026-11-11T00:00:00Z', 'i': 1}) _
+
+self = <packaging.test_spend_ledger.SpendLedgerCursorTypes testMethod=test_cursor_field_types_are_validated>
+
+    def test_cursor_field_types_are_validated(self) -> None:
+        view = self.create(amount=100)
+        spend_id = view["spend_id"]
+        good_a = "2026-11-11T00:00:00Z"
+        cases = [
+            {"a": good_a, "i": 1},
+            {"a": good_a, "i": 12345},
+            {"a": good_a, "i": None},
+            {"a": 1, "i": spend_id},
+            {"a": None, "i": spend_id},
+            {"a": 1.5, "i": spend_id},
+            {"a": good_a, "i": spend_id, "x": 1},
+            {"a": good_a},
+            {"i": spend_id},
+            {"a": good_a + " ", "i": spend_id},
+            {"a": "2026-11-11T00:00:00", "i": spend_id},
+            {"a": "x" * 21, "i": spend_id},
+            {"a": good_a, "i": spend_id + "a"},
+            {"a": good_a, "i": "spd-" + "0" * 31},
+            {"a": good_a, "i": "SPD-" + "a" * 32},
+            {"a": good_a, "i": "é" + "a" * 38},
+        ]
+        for cur in cases:
+            cursor = _b64url(json.dumps(cur).encode("utf-8"))
+            with self.subTest(cursor=cur):
+>               status, body, _ = self.call(
+                    "GET", "/v1/spend/ledger?cursor=" + cursor,
+                    token=self.token)
+
+test_spend_ledger.py:2294: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+test_spend_ledger.py:411: in call
+    with urllib.request.urlopen(req, timeout=30) as resp:
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+../../../runtime/python/cpython-3.12.14-macos-aarch64-none/lib/python3.12/urllib/request.py:215: in urlopen
+    return opener.open(url, data, timeout)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+../../../runtime/python/cpython-3.12.14-macos-aarch64-none/lib/python3.12/urllib/request.py:515: in open
+    response = self._open(req, data)
+               ^^^^^^^^^^^^^^^^^^^^^
+../../../runtime/python/cpython-3.12.14-macos-aarch64-none/lib/python3.12/urllib/request.py:532: in _open
+    result = self._call_chain(self.handle_open, protocol, protocol +
+../../../runtime/python/cpython-3.12.14-macos-aarch64-none/lib/python3.12/urllib/request.py:492: in _call_chain
+    result = func(*args)
+             ^^^^^^^^^^^
+../../../runtime/python/cpython-3.12.14-macos-aarch64-none/lib/python3.12/urllib/request.py:1373: in http_open
+    return self.do_open(http.client.HTTPConnection, req)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+../../../runtime/python/cpython-3.12.14-macos-aarch64-none/lib/python3.12/urllib/request.py:1348: in do_open
+    r = h.getresponse()
+        ^^^^^^^^^^^^^^^
+../../../runtime/python/cpython-3.12.14-macos-aarch64-none/lib/python3.12/http/client.py:1478: in getresponse
+    response.begin()
+../../../runtime/python/cpython-3.12.14-macos-aarch64-none/lib/python3.12/http/client.py:343: in begin
+    version, status, reason = self._read_status()
+                              ^^^^^^^^^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <http.client.HTTPResponse object at 0x109599600>
+
+    def _read_status(self):
+        line = str(self.fp.readline(_MAXLINE + 1), "iso-8859-1")
+        if len(line) > _MAXLINE:
+            raise LineTooLong("status line")
+        if self.debuglevel > 0:
+            print("reply:", repr(line))
+        if not line:
+            # Presumably, the server closed the connection before
+            # sending a valid response.
+>           raise RemoteDisconnected("Remote end closed connection without"
+                                     " response")
+E           http.client.RemoteDisconnected: Remote end closed connection without response
+
+../../../runtime/python/cpython-3.12.14-macos-aarch64-none/lib/python3.12/http/client.py:312: RemoteDisconnected
+_ SpendLedgerCursorTypes.test_cursor_field_types_are_validated (cursor={'a': '2026-11-11T00:00:00Z', 'i': 12345}) _
+
+self = <packaging.test_spend_ledger.SpendLedgerCursorTypes testMethod=test_cursor_field_types_are_validated>
+
+    def test_cursor_field_types_are_validated(self) -> None:
+        view = self.create(amount=100)
+        spend_id = view["spend_id"]
+        good_a = "2026-11-11T00:00:00Z"
+        cases = [
+            {"a": good_a, "i": 1},
+            {"a": good_a, "i": 12345},
+            {"a": good_a, "i": None},
+            {"a": 1, "i": spend_id},
+            {"a": None, "i": spend_id},
+            {"a": 1.5, "i": spend_id},
+            {"a": good_a, "i": spend_id, "x": 1},
+            {"a": good_a},
+            {"i": spend_id},
+            {"a": good_a + " ", "i": spend_id},
+            {"a": "2026-11-11T00:00:00", "i": spend_id},
+            {"a": "x" * 21, "i": spend_id},
+            {"a": good_a, "i": spend_id + "a"},
+            {"a": good_a, "i": "spd-" + "0" * 31},
+            {"a": good_a, "i": "SPD-" + "a" * 32},
+            {"a": good_a, "i": "é" + "a" * 38},
+        ]
+        for cur in cases:
+            cursor = _b64url(json.dumps(cur).encode("utf-8"))
+            with self.subTest(cursor=cur):
+>               status, body, _ = self.call(
+                    "GET", "/v1/spend/ledger?cursor=" + cursor,
+                    token=self.token)
+
+test_spend_ledger.py:2294: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+test_spend_ledger.py:411: in call
+    with urllib.request.urlopen(req, timeout=30) as resp:
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+../../../runtime/python/cpython-3.12.14-macos-aarch64-none/lib/python3.12/urllib/request.py:215: in urlopen
+    return opener.open(url, data, timeout)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+../../../runtime/python/cpython-3.12.14-macos-aarch64-none/lib/python3.12/urllib/request.py:515: in open
+    response = self._open(req, data)
+               ^^^^^^^^^^^^^^^^^^^^^
+../../../runtime/python/cpython-3.12.14-macos-aarch64-none/lib/python3.12/urllib/request.py:532: in _open
+    result = self._call_chain(self.handle_open, protocol, protocol +
+../../../runtime/python/cpython-3.12.14-macos-aarch64-none/lib/python3.12/urllib/request.py:492: in _call_chain
+    result = func(*args)
+             ^^^^^^^^^^^
+../../../runtime/python/cpython-3.12.14-macos-aarch64-none/lib/python3.12/urllib/request.py:1373: in http_open
+    return self.do_open(http.client.HTTPConnection, req)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+../../../runtime/python/cpython-3.12.14-macos-aarch64-none/lib/python3.12/urllib/request.py:1348: in do_open
+    r = h.getresponse()
+        ^^^^^^^^^^^^^^^
+../../../runtime/python/cpython-3.12.14-macos-aarch64-none/lib/python3.12/http/client.py:1478: in getresponse
+    response.begin()
+../../../runtime/python/cpython-3.12.14-macos-aarch64-none/lib/python3.12/http/client.py:343: in begin
+    version, status, reason = self._read_status()
+                              ^^^^^^^^^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <http.client.HTTPResponse object at 0x1094e7c70>
+
+    def _read_status(self):
+        line = str(self.fp.readline(_MAXLINE + 1), "iso-8859-1")
+        if len(line) > _MAXLINE:
+            raise LineTooLong("status line")
+        if self.debuglevel > 0:
+            print("reply:", repr(line))
+        if not line:
+            # Presumably, the server closed the connection before
+            # sending a valid response.
+>           raise RemoteDisconnected("Remote end closed connection without"
+                                     " response")
+E           http.client.RemoteDisconnected: Remote end closed connection without response
+
+../../../runtime/python/cpython-3.12.14-macos-aarch64-none/lib/python3.12/http/client.py:312: RemoteDisconnected
+_ SpendLedgerCursorTypes.test_cursor_field_types_are_validated (cursor={'a': '2026-11-11T00:00:00Z ', 'i': 'spd-f102c7fdad8c37dd301d6c62258d5d14'}) _
+
+self = <packaging.test_spend_ledger.SpendLedgerCursorTypes testMethod=test_cursor_field_types_are_validated>
+
+    def test_cursor_field_types_are_validated(self) -> None:
+        view = self.create(amount=100)
+        spend_id = view["spend_id"]
+        good_a = "2026-11-11T00:00:00Z"
+        cases = [
+            {"a": good_a, "i": 1},
+            {"a": good_a, "i": 12345},
+            {"a": good_a, "i": None},
+            {"a": 1, "i": spend_id},
+            {"a": None, "i": spend_id},
+            {"a": 1.5, "i": spend_id},
+            {"a": good_a, "i": spend_id, "x": 1},
+            {"a": good_a},
+            {"i": spend_id},
+            {"a": good_a + " ", "i": spend_id},
+            {"a": "2026-11-11T00:00:00", "i": spend_id},
+            {"a": "x" * 21, "i": spend_id},
+            {"a": good_a, "i": spend_id + "a"},
+            {"a": good_a, "i": "spd-" + "0" * 31},
+            {"a": good_a, "i": "SPD-" + "a" * 32},
+            {"a": good_a, "i": "é" + "a" * 38},
+        ]
+        for cur in cases:
+            cursor = _b64url(json.dumps(cur).encode("utf-8"))
+            with self.subTest(cursor=cur):
+                status, body, _ = self.call(
+                    "GET", "/v1/spend/ledger?cursor=" + cursor,
+                    token=self.token)
+>               self.assertEqual(status, 400, (cur, body))
+E               AssertionError: 200 != 400 : ({'a': '2026-11-11T00:00:00Z ', 'i': 'spd-f102c7fdad8c37dd301d6c62258d5d14'}, b'{"schema_version":1,"month":"2026-11","entries":[],"next_cursor":null}')
+
+test_spend_ledger.py:2297: AssertionError
+_ SpendLedgerCursorTypes.test_cursor_field_types_are_validated (cursor={'a': '2026-11-11T00:00:00', 'i': 'spd-f102c7fdad8c37dd301d6c62258d5d14'}) _
+
+self = <packaging.test_spend_ledger.SpendLedgerCursorTypes testMethod=test_cursor_field_types_are_validated>
+
+    def test_cursor_field_types_are_validated(self) -> None:
+        view = self.create(amount=100)
+        spend_id = view["spend_id"]
+        good_a = "2026-11-11T00:00:00Z"
+        cases = [
+            {"a": good_a, "i": 1},
+            {"a": good_a, "i": 12345},
+            {"a": good_a, "i": None},
+            {"a": 1, "i": spend_id},
+            {"a": None, "i": spend_id},
+            {"a": 1.5, "i": spend_id},
+            {"a": good_a, "i": spend_id, "x": 1},
+            {"a": good_a},
+            {"i": spend_id},
+            {"a": good_a + " ", "i": spend_id},
+            {"a": "2026-11-11T00:00:00", "i": spend_id},
+            {"a": "x" * 21, "i": spend_id},
+            {"a": good_a, "i": spend_id + "a"},
+            {"a": good_a, "i": "spd-" + "0" * 31},
+            {"a": good_a, "i": "SPD-" + "a" * 32},
+            {"a": good_a, "i": "é" + "a" * 38},
+        ]
+        for cur in cases:
+            cursor = _b64url(json.dumps(cur).encode("utf-8"))
+            with self.subTest(cursor=cur):
+                status, body, _ = self.call(
+                    "GET", "/v1/spend/ledger?cursor=" + cursor,
+                    token=self.token)
+>               self.assertEqual(status, 400, (cur, body))
+E               AssertionError: 200 != 400 : ({'a': '2026-11-11T00:00:00', 'i': 'spd-f102c7fdad8c37dd301d6c62258d5d14'}, b'{"schema_version":1,"month":"2026-11","entries":[],"next_cursor":null}')
+
+test_spend_ledger.py:2297: AssertionError
+_ SpendLedgerCursorTypes.test_cursor_field_types_are_validated (cursor={'a': 'xxxxxxxxxxxxxxxxxxxxx', 'i': 'spd-f102c7fdad8c37dd301d6c62258d5d14'}) _
+
+self = <packaging.test_spend_ledger.SpendLedgerCursorTypes testMethod=test_cursor_field_types_are_validated>
+
+    def test_cursor_field_types_are_validated(self) -> None:
+        view = self.create(amount=100)
+        spend_id = view["spend_id"]
+        good_a = "2026-11-11T00:00:00Z"
+        cases = [
+            {"a": good_a, "i": 1},
+            {"a": good_a, "i": 12345},
+            {"a": good_a, "i": None},
+            {"a": 1, "i": spend_id},
+            {"a": None, "i": spend_id},
+            {"a": 1.5, "i": spend_id},
+            {"a": good_a, "i": spend_id, "x": 1},
+            {"a": good_a},
+            {"i": spend_id},
+            {"a": good_a + " ", "i": spend_id},
+            {"a": "2026-11-11T00:00:00", "i": spend_id},
+            {"a": "x" * 21, "i": spend_id},
+            {"a": good_a, "i": spend_id + "a"},
+            {"a": good_a, "i": "spd-" + "0" * 31},
+            {"a": good_a, "i": "SPD-" + "a" * 32},
+            {"a": good_a, "i": "é" + "a" * 38},
+        ]
+        for cur in cases:
+            cursor = _b64url(json.dumps(cur).encode("utf-8"))
+            with self.subTest(cursor=cur):
+                status, body, _ = self.call(
+                    "GET", "/v1/spend/ledger?cursor=" + cursor,
+                    token=self.token)
+>               self.assertEqual(status, 400, (cur, body))
+E               AssertionError: 200 != 400 : ({'a': 'xxxxxxxxxxxxxxxxxxxxx', 'i': 'spd-f102c7fdad8c37dd301d6c62258d5d14'}, b'{"schema_version":1,"month":"2026-11","entries":[{"spend_id":"spd-f102c7fdad8c37dd301d6c62258d5d14","state":"pending","revision":1,"amount_cents":100,"currency":"CNY","payee":{"name":"\xe5\x95\x86\xe6\x88\xb7\xe7\x94\xb2\xe6\xb5\x8b\xe8\xaf\x95XYZ","platform":"alipay","account_hint":"6789"},"purpose":"\xe6\xb5\x8b\xe8\xaf\x95\xe7\x94\xa8\xe9\x80\x94ABC","purpose_sha256":"bf74daa33766f3c666cb003e3afbb42ffff1fc7a6507b91ae05814560e326b63","budget_month":"2026-11","created_at":"2026-11-12T07:48:44Z","decided_at":null,"charged_at":null,"rejection_reason":null,"execution_key":"exk-3af1e6db9e445c636b88306437e3e1f6","execution_pending":false}],"next_cursor":null}')
+
+test_spend_ledger.py:2297: AssertionError
+______ SpendLedgerCursorTypes.test_cursor_must_be_a_json_object (raw=b'') ______
+
+self = <packaging.test_spend_ledger.SpendLedgerCursorTypes testMethod=test_cursor_must_be_a_json_object>
+
+    def test_cursor_must_be_a_json_object(self) -> None:
+        for raw in (b"5", b"[1,2]", b'"x"', b"true", b"\xff\xfe", b""):
+            cursor = _b64url(raw)
+            with self.subTest(raw=raw):
+                status, body, _ = self.call(
+                    "GET", "/v1/spend/ledger?cursor=" + cursor,
+                    token=self.token)
+>               self.assertEqual(status, 400, (raw, body))
+E               AssertionError: 200 != 400 : (b'', b'{"schema_version":1,"month":"2026-11","entries":[],"next_cursor":null}')
+
+test_spend_ledger.py:2307: AssertionError
+___________ SpendPayeeBinding.test_account_hint_swap_breaks_approval ___________
+
+self = <packaging.test_spend_ledger.SpendPayeeBinding testMethod=test_account_hint_swap_breaks_approval>
+
+    def test_account_hint_swap_breaks_approval(self) -> None:
+>       self._tampered_payee_fails(
+            "UPDATE requests SET payee_account_hint='0000' WHERE spend_id=?")
+
+test_spend_ledger.py:2370: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+test_spend_ledger.py:2357: in _tampered_payee_fails
+    self.assertEqual(status, 403, body)
+E   AssertionError: 202 != 403 : b'{"schema_version":1,"request_id":"eda1b9a6-2968-43f7-9376-cb5ba7f5559f","spend_id":"spd-87e06f97e51104326048c21ee29477e8","decision":"approve","revision":1,"digest":"sha256:9bd3ed97fd8e617b5ac8910ec2457a51b9b39e56167b68a93b1b84bee7e05321","decided_at":"2026-11-12T07:48:45Z","state":"reserved","reason":null,"reason_sha256":null,"execution_pending":true,"replayed":false}'
+----------------------------- Captured stderr call -----------------------------
+2026-11-12T15:48:45 device=phone-1 route=spend_enroll_challenge status=200 ms=1
+2026-11-12T15:48:45 device=phone-1 route=spend_enroll status=200 ms=0
+2026-11-12T15:48:45 device=phone-1 route=spend_challenge status=200 ms=0
+2026-11-12T15:48:45 device=phone-1 route=spend_decision status=202 ms=0
+_______________ SpendPayeeBinding.test_name_swap_breaks_approval _______________
+
+self = <packaging.test_spend_ledger.SpendPayeeBinding testMethod=test_name_swap_breaks_approval>
+
+    def test_name_swap_breaks_approval(self) -> None:
+>       self._tampered_payee_fails(
+            "UPDATE requests SET payee_name='别的商户' WHERE spend_id=?")
+
+test_spend_ledger.py:2374: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+test_spend_ledger.py:2357: in _tampered_payee_fails
+    self.assertEqual(status, 403, body)
+E   AssertionError: 409 != 403 : b'{"error": "stale_revision_or_digest", "code": "stale_revision_or_digest"}'
+----------------------------- Captured stderr call -----------------------------
+2026-11-12T15:48:45 device=phone-1 route=spend_enroll_challenge status=200 ms=1
+2026-11-12T15:48:45 device=phone-1 route=spend_enroll status=200 ms=0
+2026-11-12T15:48:45 device=phone-1 route=spend_challenge status=200 ms=0
+2026-11-12T15:48:45 device=phone-1 route=spend_decision status=409 ms=0
+_____________ SpendPayeeBinding.test_payload_binds_the_whole_payee _____________
+
+self = <packaging.test_spend_ledger.SpendPayeeBinding testMethod=test_payload_binds_the_whole_payee>
+
+    def test_payload_binds_the_whole_payee(self) -> None:
+        att = self.enroll_phone()
+        view = self.create()
+        sl = _module()
+        challenge = self._challenge(view)
+        inner = challenge["sign_payload"]
+        self.assertEqual(inner["payee_name"], "商户甲测试XYZ")
+        expected = hashlib.sha256(
+            (unicodedata.normalize("NFC", "商户甲测试XYZ") + "\x1f"
+             + unicodedata.normalize("NFC", "alipay") + "\x1f"
+             + "6789").encode("utf-8")).hexdigest()
+>       self.assertEqual(inner["payee_sha256"], expected)
+                         ^^^^^^^^^^^^^^^^^^^^^
+E       KeyError: 'payee_sha256'
+
+test_spend_ledger.py:2342: KeyError
+----------------------------- Captured stderr call -----------------------------
+2026-11-12T15:48:46 device=phone-1 route=spend_enroll_challenge status=200 ms=1
+2026-11-12T15:48:46 device=phone-1 route=spend_enroll status=200 ms=0
+2026-11-12T15:48:46 device=phone-1 route=spend_challenge status=200 ms=0
+_____________ SpendPayeeBinding.test_platform_swap_breaks_approval _____________
+
+self = <packaging.test_spend_ledger.SpendPayeeBinding testMethod=test_platform_swap_breaks_approval>
+
+    def test_platform_swap_breaks_approval(self) -> None:
+>       self._tampered_payee_fails(
+            "UPDATE requests SET payee_platform='wechat' WHERE spend_id=?")
+
+test_spend_ledger.py:2366: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+test_spend_ledger.py:2357: in _tampered_payee_fails
+    self.assertEqual(status, 403, body)
+E   AssertionError: 202 != 403 : b'{"schema_version":1,"request_id":"94b00212-60c1-4f37-9522-82b12b425914","spend_id":"spd-fa6f5ee68cc2184871067e05d9e228c8","decision":"approve","revision":1,"digest":"sha256:d3e50b53971968c30e0581d21180dee264ed07dadf4f49dd90bdafe9c9a27abc","decided_at":"2026-11-12T07:48:46Z","state":"reserved","reason":null,"reason_sha256":null,"execution_pending":true,"replayed":false}'
+----------------------------- Captured stderr call -----------------------------
+2026-11-12T15:48:46 device=phone-1 route=spend_enroll_challenge status=200 ms=1
+2026-11-12T15:48:46 device=phone-1 route=spend_enroll status=200 ms=0
+2026-11-12T15:48:46 device=phone-1 route=spend_challenge status=200 ms=0
+2026-11-12T15:48:46 device=phone-1 route=spend_decision status=202 ms=0
+_ SpendApproveBudgetRace.test_concurrent_approvals_cannot_both_reserve_the_balance _
+
+self = <packaging.test_spend_ledger.SpendApproveBudgetRace testMethod=test_concurrent_approvals_cannot_both_reserve_the_balance>
+
+    def test_concurrent_approvals_cannot_both_reserve_the_balance(self) -> None:
+        att = self.enroll_phone()
+        view_a = self.create(amount=30000)
+        view_b = self.create(amount=30000)
+        sl = _module()
+        ledger_a = self.ledger()
+        ledger_b = sl.SpendLedger(self.db_path, budget_path=self.budget_path,
+                                  executor=None, attest_root_pem=None)
+        challenge_a = json.loads(self.call(
+            "POST", "/v1/spend/requests/%s/challenge" % view_a["spend_id"],
+            token=self.phone_token)[1])
+        challenge_b = json.loads(self.call(
+            "POST", "/v1/spend/requests/%s/challenge" % view_b["spend_id"],
+            token=self.phone_token)[1])
+        body_a = {
+            "request_id": str(uuid.uuid4()), "decision": "approve",
+            "revision": 1, "digest": view_a["digest"],
+            "challenge_id": challenge_a["challenge_id"],
+            "signature_alg": "ES256-DER",
+            "signature": att.sign_payload(
+                _b64url_dec(challenge_a["sign_payload_b64"]))}
+        body_b = {
+            "request_id": str(uuid.uuid4()), "decision": "approve",
+            "revision": 1, "digest": view_b["digest"],
+            "challenge_id": challenge_b["challenge_id"],
+            "signature_alg": "ES256-DER",
+            "signature": att.sign_payload(
+                _b64url_dec(challenge_b["sign_payload_b64"]))}
+        real_checks = ledger_a._approve_checks
+        captured: dict[str, tuple] = {}
+        armed = {"yes": True}
+    
+        def hooked(conn, row, device_id, device_kind, challenge_id, signature):
+            real_checks(conn, row, device_id, device_kind,
+                        challenge_id, signature)
+            if armed["yes"]:
+                armed["yes"] = False
+                # the second process approves and COMMITS between our
+                # strong-auth check and our write transaction
+                captured["b"] = ledger_b.decide(
+                    view_b["spend_id"], "phone-1", "phone", body_b)
+    
+        ledger_a._approve_checks = hooked
+        try:
+            status, body_out, _ = self.call(
+                "POST", "/v1/spend/requests/%s/decision" % view_a["spend_id"],
+                body_a, token=self.phone_token)
+        finally:
+            ledger_a._approve_checks = real_checks
+>       self.assertEqual(captured["b"][0], 202, captured["b"][1])
+E       AssertionError: {'schema_version': 1, 'request_id': '0e27[348 chars]alse} != 202 : 202
+
+test_spend_ledger.py:2432: AssertionError
+----------------------------- Captured stderr call -----------------------------
+2026-11-12T15:48:47 device=phone-1 route=spend_enroll_challenge status=200 ms=1
+2026-11-12T15:48:47 device=phone-1 route=spend_enroll status=200 ms=0
+2026-11-12T15:48:47 device=phone-1 route=spend_challenge status=200 ms=0
+2026-11-12T15:48:47 device=phone-1 route=spend_challenge status=200 ms=0
+2026-11-12T15:48:47 device=phone-1 route=spend_decision status=202 ms=0
+__ SpendAttemptLease.test_approval_commit_is_always_accompanied_by_an_attempt __
+
+self = <packaging.test_spend_ledger.SpendAttemptLease testMethod=test_approval_commit_is_always_accompanied_by_an_attempt>
+
+    def test_approval_commit_is_always_accompanied_by_an_attempt(self) -> None:
+        att = self.enroll_phone()  # no executor configured
+        view = self.create()
+        decision = self._approve_body(view, att)
+        status, body_out, _ = self.call(
+            "POST", "/v1/spend/requests/%s/decision" % view["spend_id"],
+            decision, token=self.phone_token)
+        self.assertEqual(status, 202, body_out)
+        receipt = json.loads(body_out)
+        self.assertEqual(receipt["state"], "reserved")
+        self.assertTrue(receipt["execution_pending"])
+>       row = self._attempt_row(view["execution_key"])
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+test_spend_ledger.py:2486: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <packaging.test_spend_ledger.SpendAttemptLease testMethod=test_approval_commit_is_always_accompanied_by_an_attempt>
+execution_key = 'exk-a1933d12fea92053fb0d0088487f0ed5'
+
+    def _attempt_row(self, execution_key):
+        conn = sqlite3.connect(str(self.db_path))
+        try:
+>           return conn.execute(
+                "SELECT status, lease_until, request_id FROM"
+                " execution_attempts WHERE execution_key=?",
+                (execution_key,)).fetchone()
+E               sqlite3.OperationalError: no such column: lease_until
+
+test_spend_ledger.py:2468: OperationalError
+----------------------------- Captured stderr call -----------------------------
+2026-11-12T15:48:47 device=phone-1 route=spend_enroll_challenge status=200 ms=1
+2026-11-12T15:48:47 device=phone-1 route=spend_enroll status=200 ms=0
+2026-11-12T15:48:47 device=phone-1 route=spend_challenge status=200 ms=0
+2026-11-12T15:48:47 device=phone-1 route=spend_decision status=202 ms=0
+________ SpendAttemptLease.test_executor_backed_attempt_carries_a_lease ________
+
+self = <packaging.test_spend_ledger.SpendAttemptLease testMethod=test_executor_backed_attempt_carries_a_lease>
+
+    def test_executor_backed_attempt_carries_a_lease(self) -> None:
+        att = self.enroll_phone()
+        executor = RecordingExecutor("charged")
+        self.gateway.spend._executor = executor
+        view = self.create()
+        decision = self._approve_body(view, att)
+        status, body_out, _ = self.call(
+            "POST", "/v1/spend/requests/%s/decision" % view["spend_id"],
+            decision, token=self.phone_token)
+        self.assertEqual(status, 202, body_out)
+        # after settlement the attempt is closed
+>       row = self._attempt_row(view["execution_key"])
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+test_spend_ledger.py:2513: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <packaging.test_spend_ledger.SpendAttemptLease testMethod=test_executor_backed_attempt_carries_a_lease>
+execution_key = 'exk-c4973df7df17b6ef2eb68004ce3fda2e'
+
+    def _attempt_row(self, execution_key):
+        conn = sqlite3.connect(str(self.db_path))
+        try:
+>           return conn.execute(
+                "SELECT status, lease_until, request_id FROM"
+                " execution_attempts WHERE execution_key=?",
+                (execution_key,)).fetchone()
+E               sqlite3.OperationalError: no such column: lease_until
+
+test_spend_ledger.py:2468: OperationalError
+----------------------------- Captured stderr call -----------------------------
+2026-11-12T15:48:48 device=phone-1 route=spend_enroll_challenge status=200 ms=1
+2026-11-12T15:48:48 device=phone-1 route=spend_enroll status=200 ms=0
+2026-11-12T15:48:48 device=phone-1 route=spend_challenge status=200 ms=0
+2026-11-12T15:48:48 device=phone-1 route=spend_decision status=202 ms=0
+=========================== short test summary info ============================
+FAILED test_spend_ledger.py::SpendApprove::test_challenge_payload_matches_contract
+FAILED test_spend_ledger.py::SpendR3SecureFiles::test_chmod_failure_fails_closed_and_closes_connection
+FAILED test_spend_ledger.py::SpendR3SecureFiles::test_loose_permissions_fail_closed
+FAILED test_spend_ledger.py::SpendR3ExecutionWindow::test_attempt_insert_failure_rolls_back_the_whole_approval
+FAILED test_spend_ledger.py::SpendR3ExecutionWindow::test_crash_after_payment_reconciles_only_after_lease_expiry
+SUBFAILED(value=2.9802322387695312e-08) test_spend_ledger.py::SpendFloatCanonicalization::test_non_integer_numbers_are_rejected
+SUBFAILED(value=1e+21) test_spend_ledger.py::SpendFloatCanonicalization::test_non_integer_numbers_are_rejected
+SUBFAILED(value=4.5) test_spend_ledger.py::SpendFloatCanonicalization::test_non_integer_numbers_are_rejected
+SUBFAILED(value=0.002) test_spend_ledger.py::SpendFloatCanonicalization::test_non_integer_numbers_are_rejected
+SUBFAILED(value=1e+30) test_spend_ledger.py::SpendFloatCanonicalization::test_non_integer_numbers_are_rejected
+SUBFAILED(value=1e-27) test_spend_ledger.py::SpendFloatCanonicalization::test_non_integer_numbers_are_rejected
+SUBFAILED(value=333333333.3333333) test_spend_ledger.py::SpendFloatCanonicalization::test_non_integer_numbers_are_rejected
+SUBFAILED(value=56.0) test_spend_ledger.py::SpendFloatCanonicalization::test_non_integer_numbers_are_rejected
+SUBFAILED(value=100.0) test_spend_ledger.py::SpendFloatCanonicalization::test_non_integer_numbers_are_rejected
+SUBFAILED(value=-0.0) test_spend_ledger.py::SpendFloatCanonicalization::test_non_integer_numbers_are_rejected
+SUBFAILED(value=9007199254740992.0) test_spend_ledger.py::SpendFloatCanonicalization::test_non_integer_numbers_are_rejected
+SUBFAILED(value=9007199254740994.0) test_spend_ledger.py::SpendFloatCanonicalization::test_non_integer_numbers_are_rejected
+SUBFAILED(value={'x': 1.5}) test_spend_ledger.py::SpendFloatCanonicalization::test_non_integer_numbers_are_rejected
+SUBFAILED(value=[0.1]) test_spend_ledger.py::SpendFloatCanonicalization::test_non_integer_numbers_are_rejected
+SUBFAILED(value={'a': [2.9802322387695312e-08]}) test_spend_ledger.py::SpendFloatCanonicalization::test_non_integer_numbers_are_rejected
+SUBFAILED(value={'1': 56.0}) test_spend_ledger.py::SpendFloatCanonicalization::test_non_integer_numbers_are_rejected
+SUBFAILED(value=[{'deep': [1e+21]}]) test_spend_ledger.py::SpendFloatCanonicalization::test_non_integer_numbers_are_rejected
+FAILED test_spend_ledger.py::SpendSecureFileOrder::test_chmod_never_follows_a_symlinked_sidecar
+FAILED test_spend_ledger.py::SpendNoProcessUmask::test_store_never_touches_the_process_umask
+FAILED test_spend_ledger.py::SpendCertCriticalExtensions::test_nameconstraints_certificate_is_rejected
+FAILED test_spend_ledger.py::SpendCertCriticalExtensions::test_unknown_critical_extension_on_intermediate_is_rejected
+FAILED test_spend_ledger.py::SpendCertCriticalExtensions::test_unknown_critical_extension_on_leaf_is_rejected
+FAILED test_spend_ledger.py::SpendBudgetFileHardening::test_budget_mode_must_be_exactly_0600
+FAILED test_spend_ledger.py::SpendBudgetFileHardening::test_hardlinked_budget_file_fails_closed
+SUBFAILED(cursor={'a': '2026-11-11T00:00:00Z', 'i': 1}) test_spend_ledger.py::SpendLedgerCursorTypes::test_cursor_field_types_are_validated
+SUBFAILED(cursor={'a': '2026-11-11T00:00:00Z', 'i': 12345}) test_spend_ledger.py::SpendLedgerCursorTypes::test_cursor_field_types_are_validated
+SUBFAILED(cursor={'a': '2026-11-11T00:00:00Z ', 'i': 'spd-f102c7fdad8c37dd301d6c62258d5d14'}) test_spend_ledger.py::SpendLedgerCursorTypes::test_cursor_field_types_are_validated
+SUBFAILED(cursor={'a': '2026-11-11T00:00:00', 'i': 'spd-f102c7fdad8c37dd301d6c62258d5d14'}) test_spend_ledger.py::SpendLedgerCursorTypes::test_cursor_field_types_are_validated
+SUBFAILED(cursor={'a': 'xxxxxxxxxxxxxxxxxxxxx', 'i': 'spd-f102c7fdad8c37dd301d6c62258d5d14'}) test_spend_ledger.py::SpendLedgerCursorTypes::test_cursor_field_types_are_validated
+SUBFAILED(raw=b'') test_spend_ledger.py::SpendLedgerCursorTypes::test_cursor_must_be_a_json_object
+FAILED test_spend_ledger.py::SpendPayeeBinding::test_account_hint_swap_breaks_approval
+FAILED test_spend_ledger.py::SpendPayeeBinding::test_name_swap_breaks_approval
+FAILED test_spend_ledger.py::SpendPayeeBinding::test_payload_binds_the_whole_payee
+FAILED test_spend_ledger.py::SpendPayeeBinding::test_platform_swap_breaks_approval
+FAILED test_spend_ledger.py::SpendApproveBudgetRace::test_concurrent_approvals_cannot_both_reserve_the_balance
+FAILED test_spend_ledger.py::SpendAttemptLease::test_approval_commit_is_always_accompanied_by_an_attempt
+FAILED test_spend_ledger.py::SpendAttemptLease::test_executor_backed_attempt_carries_a_lease
+42 failed, 84 passed, 21 subtests passed in 51.88s

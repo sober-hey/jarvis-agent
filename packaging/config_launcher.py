@@ -15,6 +15,7 @@ import os
 import re
 import subprocess
 import sys
+from datetime import UTC
 from pathlib import Path
 from typing import NamedTuple, NoReturn, cast
 
@@ -192,7 +193,7 @@ def test_adapter(
 
 def self_evaluate() -> dict[str, object]:
     """Read public schema and prompt policy only; never check a route or key."""
-    from datetime import datetime, timezone
+    from datetime import datetime
 
     fields = sorted(config.CONFIG_FIELDS)
     checks = {
@@ -214,7 +215,7 @@ def self_evaluate() -> dict[str, object]:
         "improvement_directions": [
             "Unify consumer handoff validation without placing credentials in argv or reports."
         ],
-        "last_evaluated_at": datetime.now(timezone.utc).isoformat(),
+        "last_evaluated_at": datetime.now(UTC).isoformat(),
         "route_fields": fields,
         "chat_byte_limit": CHAT_CONTEXT_BYTE_LIMIT,
         "checks": checks,

@@ -1,0 +1,40 @@
+{
+  "schema": 3,
+  "updated": "2026-11-10",
+  "portal": {
+    "name": "个人运转台",
+    "url": "http://127.0.0.1:8899/",
+    "login": "sober"
+  },
+  "access": "所有系统都从统一入口 http://127.0.0.1:8899/ 进（全部在本机 Mac 上）：一次登录一年有效，用户名 sober，口令只有 Sir 自己知道，我不保存也不需要。同一 Wi-Fi 下局域网地址 http://192.168.1.15:8899/、Tailscale 内网 http://100.64.0.1:8899/ 也能进。考公有自己的账号，首次进入要在它的登录框里登录或选择游客模式。已迁离旧服务器 47.113.225.155，那个地址停用了；域名 jarvis.jadeyn.cn 尚未备案，备案后指向本机。",
+  "systems": [
+    {
+      "id": "ops",
+      "name": "个人运转台",
+      "url": "http://127.0.0.1:8899/",
+      "unit": "sir-ops",
+      "port": 18899,
+      "code_path": "/Volumes/扩展硬盘/软件开发/JARVIS/apps/ops",
+      "note": "统一入口本身；每过一刻钟巡视（sir-ops-patrol，calendar-gate *:05），08:20/20:20 邮件汇报（sir-ops-report）；开发地图在同一入口的 #/jarvis-dev"
+    },
+    {
+      "id": "kaogong",
+      "name": "考公脑库",
+      "url": "http://127.0.0.1:8899/kaogong/",
+      "unit": "sir-kaogong",
+      "port": 18300,
+      "code_path": "/Volumes/扩展硬盘/软件开发/JARVIS/apps/kaogong",
+      "note": "从统一入口进；它有自己的账号，首次进入要在它的登录框登录或选游客模式；时政每 15 分钟更新（sir-kaogong-news，calendar-gate */15）"
+    },
+    {
+      "id": "chat",
+      "name": "网页对话",
+      "url": "http://127.0.0.1:8899/chat/",
+      "unit": "web",
+      "port": 8767,
+      "code_path": "/Volumes/扩展硬盘/软件开发/JARVIS/work/mac-local",
+      "note": "Sir 现在和我说话用的页面，挂在统一入口下；本机常驻进程是 company supervisor 的 web 服务"
+    }
+  ],
+  "retired_ports": [8901, 8300, 8443]
+}

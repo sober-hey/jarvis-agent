@@ -8,9 +8,11 @@ explicitly returns errors/success. Mutating methods never push or force.
 from __future__ import annotations
 
 import os
-from pathlib import Path
 import subprocess
+from pathlib import Path
 from typing import Any
+
+import subprocess_env
 
 
 def self_evaluate() -> dict[str, Any]:
@@ -44,7 +46,14 @@ class GitOps:
         raw = subprocess.run(
             ["git", "--no-pager", *args],
             cwd=self.repo_root,
+            # GIT_TERMINAL_PROMPT=0 so a missing credential helper fails
+            # fast instead of blocking this synchronous call on an
+            # interactive username/password prompt that can never be
+            # answered (audit TASK-009).
+            env=subprocess_env.scrubbed_env({"GIT_TERMINAL_PROMPT": "0"}),
             capture_output=True,
+            stdin=subprocess.DEVNULL,
+            timeout=30,
             check=False,
         )
         # Decode explicitly: text=True would normalize carriage returns inside
@@ -154,7 +163,7 @@ class GitOps:
         if len(fields) % 4:
             raise ValueError("Git log returned malformed NUL-delimited output")
         return [
-            dict(zip(("hash", "message", "author", "date"), fields[i : i + 4]))
+            dict(zip(("hash", "message", "author", "date"), fields[i : i + 4], strict=False))
             for i in range(0, len(fields), 4)
         ]
 

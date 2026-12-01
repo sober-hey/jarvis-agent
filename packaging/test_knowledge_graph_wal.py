@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
+from evidence_support import private_scratch_base
 from knowledge_graph import KnowledgeGraph
 from sir_profile import SirProfile
 
@@ -19,8 +20,7 @@ from sir_profile import SirProfile
 class KnowledgeGraphWalTests(unittest.TestCase):
     def setUp(self) -> None:
         # Product roots reject host scratch; all fixtures are disposable and private.
-        parent = Path.home() / ".jarvis"
-        parent.mkdir(mode=0o700, exist_ok=True)
+        parent = private_scratch_base()
         temporary = tempfile.TemporaryDirectory(prefix="kg-wal-test-", dir=parent)
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)

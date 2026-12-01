@@ -1,0 +1,13 @@
+# fast-langdetect: FastText lid.176 wrapper for shadow language identification
+# (voice/voice_langid.py, decision table #6).
+#
+# IMPORTANT: pip hashes are NOT included here because this package was pinned
+# offline. Before deploying, download on a networked machine and generate hashes:
+#
+#   pip download --no-deps fast-langdetect==1.0.1 -d /tmp/langid-dl
+#   pip hash /tmp/langid-dl/fast_langdetect-*.whl
+#
+# Then add the resulting --hash=sha256:... lines to each entry and remove this
+# comment. The install script (scripts/install_langid.sh) refuses to proceed
+# unless hashes are present, or you pass --allow-unhashed.
+fast-langdetect==1.0.1

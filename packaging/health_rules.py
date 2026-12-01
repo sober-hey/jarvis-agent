@@ -10,12 +10,19 @@ be overridden; invalid files/values raise ValueError. No readings are read.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta, timezone
 import json
 import math
+from dataclasses import dataclass, field
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
+
+# Shadow learning ledger (collection only, JARVIS_LEARNING_MODE). The import is
+# stdlib-only and side-effect free; off mode never touches the filesystem.
+try:
+    import learning_ledger
+except Exception:  # pragma: no cover - collection must never block an alert
+    learning_ledger = None  # type: ignore[assignment]
 
 
 @dataclass
@@ -26,7 +33,7 @@ class HealthAlert:
     value: float
     threshold: float
     context: str = ""
-    created_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    created_at: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
 
 
 _DEFAULTS = {
@@ -108,19 +115,38 @@ class HealthRules:
                 "增加阈值之间的一致性校验及来源质量/基线充分性标记，避免将缺测当正常",
                 "在保留工程阈值可解释性的前提下研究个体趋势，不将腕温偏差升级为诊断",
             ],
-            "last_evaluated_at": datetime.now(timezone.utc).isoformat(),
+            "last_evaluated_at": datetime.now(UTC).isoformat(),
         }
 
     def _alert(
-        self, severity: str, metric: str, rule: str, value: float, wording: str, **extra: Any
+        self,
+        severity: str,
+        metric: str,
+        rule: str,
+        value: float,
+        guidance: tuple[str, ...],
+        **extra: Any,
     ) -> HealthAlert:
+        """Structured alert only; no sentence for Sir (README constraint 2).
+
+        ``message`` carries the machine rule ID, never a hardcoded Chinese
+        sentence. ``guidance`` lists stable, non-diagnostic safety-guidance
+        codes; the model author (via HealthScheduler's outreach intent) is
+        the one who turns them into words, and always frames them as
+        engineering-threshold, non-diagnostic context.
+        """
         threshold = self.thresholds[rule]
-        message = f"Sir，{wording}；此为非诊断性工程阈值提醒。"
-        details = {"rule_id": rule, "rules_version": self.version, **extra}
+        details = {
+            "rule_id": rule,
+            "rules_version": self.version,
+            "non_diagnostic": True,
+            "guidance": list(guidance),
+            **extra,
+        }
         return HealthAlert(
             severity,
             metric,
-            message,
+            rule,
             value,
             threshold,
             json.dumps(details, ensure_ascii=False, sort_keys=True),
@@ -162,7 +188,62 @@ class HealthRules:
             values.append(v)
         return len(values), (values[-1] if values else None), anchor
 
+    def _record_rules(
+        self, analysis: dict, alerts: list[HealthAlert], version: int
+    ) -> None:
+        """Shadow collection of the rule verdict (baseline), never a decision change.
+
+        Features are the *shape* of the input and the alert severity set -- the
+        metric name, which fields were present, and the rule IDs that fired.
+        Raw readings (heart rate, SpO2, sleep hours) are deliberately excluded:
+        they are health data, and the rule ID already encodes the verdict.
+
+        Failures are swallowed inside learning_ledger; a broken learning
+        database can never suppress or alter an alert.
+        """
+        if learning_ledger is None:
+            return
+        try:
+            if not learning_ledger.enabled():
+                return
+            metric = analysis.get("metric")
+            rule_ids = sorted({alert.message for alert in alerts})
+            features = {
+                "metric": str(metric) if isinstance(metric, str) else None,
+                "rules_version": version,
+                "fields": sorted(str(key) for key in analysis),
+                "alert_count": len(alerts),
+                "severities": sorted({alert.severity for alert in alerts}),
+                "has_daily": isinstance(analysis.get("daily"), list),
+                "kind": analysis.get("kind") if isinstance(analysis.get("kind"), str) else None,
+            }
+            # The label is the baseline verdict this rule engine produced: either
+            # the fired rule IDs or "no_alert". Outcomes, if they ever arrive,
+            # are attached later through learning_ledger.record_outcome.
+            label = "|".join(rule_ids) if rule_ids else "no_alert"
+            learning_ledger.record_judgment(
+                self.data_root,
+                task="health_rule",
+                label=label,
+                features=features,
+                confidence=None,
+                source="rule",
+            )
+        except Exception:  # pragma: no cover - defensive: never block an alert
+            return
+
     def evaluate(self, analysis: dict) -> list[HealthAlert]:
+        """Rule verdict, unchanged, plus one shadow sample per call.
+
+        The returned alerts are produced exactly as before; the recording is
+        downstream of them and cannot alter or suppress a result.
+        """
+        alerts = self._evaluate(analysis)
+        if isinstance(analysis, dict):
+            self._record_rules(analysis, alerts, self.version)
+        return alerts
+
+    def _evaluate(self, analysis: dict) -> list[HealthAlert]:
         if not isinstance(analysis, dict):
             return []
         metric = analysis.get("metric")
@@ -191,7 +272,7 @@ class HealthRules:
                             "date": section.get("date", summary.get("date")),
                             "end_date": section.get("end_date", summary.get("date")),
                         }
-                        result.extend(self.evaluate(item))
+                        result.extend(self._evaluate(item))
                 return result
         if metric not in {"heart_rate", "sleep", "steps", "spo2", "temperature"}:
             return []
@@ -210,7 +291,10 @@ class HealthRules:
                         metric,
                         "resting_heart_rate_high",
                         v,
-                        "静息心率高于设定阈值，请复核测量与静息状态；若持续偏高或伴胸痛、气促、晕厥，请及时就医",
+                        (
+                            "recheck_measurement_at_rest",
+                            "seek_care_if_persistent_or_chest_pain_dyspnea_syncope",
+                        ),
                     )
                 )
             if low is not None and 0 < low < self.thresholds["resting_heart_rate_low"]:
@@ -220,7 +304,11 @@ class HealthRules:
                         metric,
                         "resting_heart_rate_low",
                         low,
-                        "静息心率偏低，请先看个人趋势、运动训练背景并复核记录；单次低值不直接判为异常",
+                        (
+                            "compare_personal_trend_and_training",
+                            "recheck_record",
+                            "single_low_not_abnormal",
+                        ),
                     )
                 )
         elif metric == "spo2":
@@ -232,7 +320,10 @@ class HealthRules:
                         metric,
                         "spo2_low",
                         v,
-                        "血氧读数低于设定阈值，请静止、正确佩戴后复测；若持续偏低或伴气促、胸痛、意识异常，请及时就医",
+                        (
+                            "recheck_still_with_correct_fit",
+                            "seek_care_if_persistent_or_dyspnea_chest_pain_confusion",
+                        ),
                     )
                 )
             streak, val, anchor = self._streak(
@@ -250,7 +341,7 @@ class HealthRules:
                         metric,
                         "daily_spo2_low",
                         val,
-                        "连续三日平均血氧低于设定阈值，请复核趋势",
+                        ("review_trend",),
                         end_date=anchor.isoformat(),
                     )
                 )
@@ -258,7 +349,7 @@ class HealthRules:
             v = _number(analysis.get("avg_sleep_hours"))
             if v is not None and 0 <= v <= 24 and v < self.thresholds["sleep_low"]:
                 alerts.append(
-                    self._alert("warning", metric, "sleep_low", v, "睡眠时长低于设定阈值")
+                    self._alert("warning", metric, "sleep_low", v, ("review_trend",))
                 )
             streak, val, anchor = self._streak(
                 analysis,
@@ -275,7 +366,7 @@ class HealthRules:
                         metric,
                         "sleep_very_low_streak",
                         val,
-                        "连续三日睡眠时长低于设定阈值，请复核趋势",
+                        ("review_trend",),
                         end_date=anchor.isoformat(),
                     )
                 )
@@ -295,7 +386,7 @@ class HealthRules:
                         metric,
                         "steps_low_streak",
                         val,
-                        "连续七日步数低于设定阈值",
+                        ("review_trend",),
                         end_date=anchor.isoformat(),
                     )
                 )
@@ -319,7 +410,10 @@ class HealthRules:
                         metric,
                         "wrist_temperature_deviation",
                         abs(deviation),
-                        "腕部温度相对个人基线偏离，请关注个人趋势；不使用绝对体温判断",
+                        (
+                            "watch_personal_trend",
+                            "relative_to_personal_baseline_not_absolute_temperature",
+                        ),
                     )
                 )
         return alerts

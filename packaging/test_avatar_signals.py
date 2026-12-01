@@ -146,6 +146,7 @@ class AvatarSignalsTests(unittest.TestCase):
 
     def test_real_voice_chunk_is_projected_without_path_or_text(self) -> None:
         import avatar_signals as avatar
+
         from voice import SpeechChunk
 
         self.assertTrue(callable(getattr(avatar.SpeechSegment, "from_voice_chunk", None)))
@@ -296,6 +297,7 @@ class AvatarSignalsTests(unittest.TestCase):
         import wave
 
         from avatar_signals import AffectSnapshot, SpeechSegment, TurnSignal, build_signals
+
         from voice import VoiceConfig, speak_stream
 
         class FakeTTS:

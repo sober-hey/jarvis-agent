@@ -1,0 +1,7 @@
+name: dashscope
+version: 0.1.0
+description: Alibaba Cloud Bailian / DashScope image generation (qwen-image / wan-image)
+author: JARVIS
+kind: backend
+requires_env:
+  - JARVIS_DASHSCOPE_KEY

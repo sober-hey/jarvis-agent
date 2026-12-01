@@ -1,39 +1,130 @@
 <!doctype html>
 <html lang="zh-CN">
 <head>
-  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="dark"><title>JARVIS</title>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0e0f10" media="(prefers-color-scheme: dark)">
+  <title>JARVIS</title>
+  <link rel="icon" href="./favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="./styles.css">
-  <script src="./app.js" defer></script><script src="./memory.js" defer></script><script src="./tasks.js" defer></script><script src="./avatar.js" defer></script>
+  <script src="./app.js" defer></script>
+  <script src="./memory.js" defer></script>
+  <script src="./tasks.js" defer></script>
+  <script src="./voice.js" defer></script>
+  <script src="./voice-ui.js" defer></script>
 </head>
 <body>
-  <main>
-    <header><div class="brand">JARVIS</div><div class="connection-row"><span id="connection" role="status">服务尚未连接</span><button id="reconnect" type="button" aria-label="检查连接">↻</button></div></header>
-    <section id="avatar-stage" aria-label="JARVIS 展示区">
-      <div id="avatar-figure" role="img" aria-label="JARVIS 动态形象（占位渲染）" data-activity="idle" data-action="normal" data-connection="disconnected">
-        <div class="avatar-halo" aria-hidden="true"></div>
-        <div class="avatar-body" aria-hidden="true">
-          <div class="avatar-shoulders"></div>
-          <div class="avatar-neck"></div>
-          <div class="avatar-head">
-            <div class="avatar-brow avatar-brow-left"></div><div class="avatar-brow avatar-brow-right"></div>
-            <div class="avatar-eye avatar-eye-left"><span class="avatar-pupil"></span></div>
-            <div class="avatar-eye avatar-eye-right"><span class="avatar-pupil"></span></div>
-            <div class="avatar-nose"></div><div class="avatar-mouth"></div>
+  <div class="app">
+    <aside class="sidebar" id="sidebar" aria-label="侧边栏" aria-hidden="true">
+      <div class="sidebar-head">
+        <span class="brand">JARVIS</span>
+        <button type="button" class="icon-btn" id="sidebar-close" aria-label="收起侧边栏">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
+        </button>
+      </div>
+      <div class="sidebar-body">
+        <p class="sidebar-label">工作区</p>
+        <nav class="nav" aria-label="功能入口">
+          <button type="button" class="nav-item" data-panel="memory">
+            <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a4 4 0 0 0-4 4v1a4 4 0 0 0-2 7.5V17a4 4 0 0 0 6 3.5 4 4 0 0 0 6-3.5v-1.5A4 4 0 0 0 16 8V7a4 4 0 0 0-4-4Z"/><path d="M12 3v17"/></svg>
+            <span>长期记忆</span>
+          </button>
+          <button type="button" class="nav-item" data-panel="tasks">
+            <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7a2 2 0 0 1 2-2h4l2 2h6a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2Z"/></svg>
+            <span>资料任务</span>
+          </button>
+        </nav>
+      </div>
+      <div class="sidebar-foot">
+        <span class="dot" id="sidebar-dot" data-connected="false" aria-hidden="true"></span>
+        <span id="sidebar-status">连接中…</span>
+      </div>
+    </aside>
+    <div class="scrim" id="scrim" hidden></div>
+    <div class="main">
+      <header class="topbar">
+        <button type="button" class="icon-btn" id="sidebar-open" aria-label="打开侧边栏" aria-controls="sidebar" aria-expanded="false">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+        </button>
+        <div class="wordmark">JARVIS</div>
+        <a class="back-ops" href="/" aria-label="返回个人运转台" title="返回个人运转台">
+          <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor"
+               stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 6l-6 6 6 6"/></svg>
+          <span>运转台</span>
+        </a>
+        <div class="conn" title="连接状态">
+          <span class="dot" id="connection" data-connected="false" role="status" aria-label="服务尚未连接"></span>
+        </div>
+      </header>
+      <main class="chat" id="chat-scroll">
+        <div class="chat-inner">
+          <div id="messages" class="messages" role="log" aria-live="polite"></div>
+          <div id="empty-state" class="empty-state" hidden>
+            <div class="empty-mark" aria-hidden="true">J</div>
+            <p>Sir，有什么事？</p>
           </div>
         </div>
+      </main>
+      <div class="composer-wrap">
+        <button type="button" class="jump-btn" id="jump-bottom" hidden>回到底部</button>
+        <p class="notice" id="notice" role="status" aria-live="polite"></p>
+        <form class="composer" id="composer" novalidate>
+          <div class="composer-box">
+            <label class="sr-only" for="prompt">给 JARVIS 发消息</label>
+            <textarea id="prompt" rows="1" maxlength="16000" placeholder="给 JARVIS 发消息…" enterkeyhint="send" autocomplete="off" spellcheck="false"></textarea>
+            <button type="button" class="icon-btn voice-btn" id="voice" aria-label="按住说话" aria-pressed="false" disabled>
+              <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4a3 3 0 0 0-3 3v5a3 3 0 0 0 6 0V7a3 3 0 0 0-3-3Z"/><path d="M6 11a6 6 0 0 0 12 0"/><path d="M12 17v3"/></svg>
+            </button>
+            <button type="button" class="send-btn" id="send" data-mode="send" aria-label="发送">
+              <svg class="icon-send" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M5.5 11.5 12 5l6.5 6.5"/></svg>
+              <svg class="icon-stop" viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="8" height="8" rx="1.6"/></svg>
+            </button>
+          </div>
+          <div class="composer-meta"><span>Enter 发送 · Shift + Enter 换行</span><span id="voice-status" class="voice-status" role="status" aria-live="polite"></span><span id="byte-count" class="byte-count"></span></div>
+        </form>
       </div>
-      <p id="avatar-status" role="status" aria-live="polite" aria-atomic="true">形象信号未连接</p>
+    </div>
+  </div>
+
+  <div class="sheet" id="sheet" hidden>
+    <div class="sheet-backdrop" id="sheet-backdrop"></div>
+    <section class="sheet-panel" role="dialog" aria-modal="true" aria-labelledby="sheet-title">
+      <header class="sheet-head">
+        <h2 id="sheet-title">长期记忆</h2>
+        <button type="button" class="icon-btn" id="sheet-close" aria-label="关闭">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
+        </button>
+      </header>
+      <div class="sheet-body">
+        <section class="panel" id="panel-memory" aria-label="长期记忆">
+          <p class="panel-hint">长期记忆会影响后续回答。改正或删除只作用于以后，不抹除历史聊天与外部模型留存。</p>
+          <div class="panel-actions"><button type="button" id="memory-refresh">刷新记忆</button></div>
+          <p id="memory-notice" class="panel-notice" role="status"></p>
+          <div id="memory-list" class="memory-list"></div>
+        </section>
+        <section class="panel" id="panel-tasks" aria-label="资料任务" hidden>
+          <p class="panel-hint">上传后由当前配置的真实模型处理。已有模型调用不会自动重发。</p>
+          <form id="task-form">
+            <label for="task-file">资料文件</label>
+            <input id="task-file" type="file" accept=".txt,.md,.pdf" required>
+            <label for="task-processing">处理类型</label>
+            <select id="task-processing">
+              <option value="summary">摘要</option>
+              <option value="translate">翻译</option>
+              <option value="extract">结构化提取</option>
+            </select>
+            <label for="task-instruction">处理要求</label>
+            <input id="task-instruction" maxlength="4096" value="用中文忠实摘要，保留关键数字与不确定性" required>
+            <button id="task-submit" type="submit">上传并处理</button>
+          </form>
+          <p id="task-notice" class="panel-notice" role="status"></p>
+          <div id="task-list" class="task-list"></div>
+        </section>
+      </div>
     </section>
-    <section id="messages" aria-label="连续记录" aria-live="polite" role="log"></section>
-    <form id="composer" novalidate>
-      <button id="composer-toggle" type="button" aria-expanded="false" aria-controls="composer-panel" title="输入">⌨</button>
-      <div id="composer-panel" hidden><label for="prompt">输入</label><textarea id="prompt" maxlength="16000" rows="2" placeholder="写一句话…" aria-describedby="notice"></textarea><div class="composer-footer"><span>Enter 发送 · Shift + Enter 换行</span><div><button id="stop" type="button" hidden>停止</button><button id="query-result" type="button" hidden>查询</button><button id="new-request" type="button" hidden>放弃</button><button id="send" type="submit">发送</button></div></div></div>
-      <p id="notice" role="status" aria-live="polite"></p>
-    </form>
-    <section id="file-tasks" aria-label="资料任务"><h2>资料任务</h2><p>上传后由当前配置的真实模型处理。</p><form id="task-form"><label for="task-file">资料文件</label><input id="task-file" type="file" accept=".txt,.md,.pdf" required><label for="task-processing">处理类型</label><select id="task-processing"><option value="summary">摘要</option><option value="translate">翻译</option><option value="extract">结构化提取</option></select><label for="task-instruction">处理要求</label><input id="task-instruction" maxlength="4096" value="用中文忠实摘要，保留关键数字与不确定性" required><button id="task-submit" type="submit">上传并处理</button></form><p id="task-notice" role="status"></p><div id="task-list"></div></section>
-    <section id="long-term-memory" aria-label="长期记忆"><h2>长期记忆</h2><button id="memory-refresh" type="button">刷新记忆</button><p id="memory-notice" role="status"></p><div id="memory-list"></div></section>
-  </main>
+  </div>
   <noscript>请启用 JavaScript。</noscript>
 </body>
 </html>

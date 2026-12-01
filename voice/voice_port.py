@@ -64,6 +64,9 @@ def self_evaluate() -> dict[str, Any]:
 class VoiceMode(enum.Enum):
     BRAIN = "brain"
     NATIVE = "native"
+    # DELEGATED: the model speaks with its own voice, but the content of every
+    # substantive answer comes from a JARVIS delegation result (MOSS-Live style).
+    DELEGATED = "delegated"
 
 
 class SpeakPriority(enum.Enum):

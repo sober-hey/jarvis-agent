@@ -127,7 +127,8 @@ class SessionResume:
     def __init__(self, data_root: Path, mind_store: MindStore) -> None:
         self.data_root = product_home.validate_root(Path(data_root))
         product_home.make_private(self.data_root)
-        if Path(mind_store.path) != self.data_root / "mind.db":
+        # 2026-11-16 自查：同上，按真实路径比较。
+        if os.path.realpath(str(mind_store.path)) != os.path.realpath(str(self.data_root / "mind.db")):
             raise ValueError("MindStore must belong to the checkpoint data root")
         self.mind_store = mind_store
         self.sessions_dir = product_home.safe_absolute(self.data_root / "sessions")

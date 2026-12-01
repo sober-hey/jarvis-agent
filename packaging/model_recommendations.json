@@ -1,0 +1,978 @@
+{
+ "schema_version": 1,
+ "sir_pin_mode": "prefer",
+ "verified_at": "2026-11-09",
+ "roster_note": "v2；价格=上游官方牌价；models[*].effective_price = 官方价 x route_multiplier（线路倍率，Sir 截图核对）；完整模型清单见model_catalog.json；rule: 能力足以胜任的候选里取牌价最低；同价时按Sir指定/异族交叉/证据决定",
+ "source_urls": {
+  "S1": "https://llmbenchmark.ai/rankings/vibe-coding",
+  "S2": "https://llmbenchmark.ai/rankings/design",
+  "S3": "https://llmbenchmark.ai/rankings/reasoning",
+  "S4": "https://llmbenchmark.ai/rankings/agentic",
+  "S5": "https://llmbenchmark.ai/rankings/knowledge",
+  "S6": "https://llmbenchmark.ai/rankings/general",
+  "S7": "https://llmbenchmark.ai/rankings/intelligence",
+  "S8": "https://mercor.com/apex/oss-benchmarks/oss-swe-bench-verified-leaderboard/sample-task",
+  "S9": "https://www.benchleader.com/benchmarks/aa_mmmu_pro",
+  "S10": "https://llmbenchmark.ai/rankings/media/image",
+  "S11": "https://llmbenchmark.ai/rankings/media/video",
+  "S12": "https://modelmenu.dev/best/writing",
+  "S13": "https://www.superclueai.com/generalpage",
+  "S14": "https://modelmenu.dev/benchmarks/mteb",
+  "S15": "https://lmarena.ai/leaderboard/search",
+  "S16": "https://api-docs.deepseek.com/quick_start/pricing",
+  "S17": "https://vals.ai/comparisons/anthropic_claude-opus-5-5-vs-openai_gpt-6.1-sol",
+  "S18": "https://docs.anthropic.com/en/docs/about-claude/pricing",
+  "S19": "https://platform.openai.com/docs/pricing",
+  "S20": "https://ai.google.dev/gemini-api/docs/pricing",
+  "S21": "https://help.aliyun.com/zh/model-studio/model-pricing",
+  "S22": "https://lmarena.ai/leaderboard/vision",
+  "S23": "https://benchlm.ai/benchmarks/wmt26",
+  "D1": "https://api-docs.deepseek.com/guides/search",
+  "D2": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash",
+  "D3": "https://news.ycombinator.com/item?id=50129045",
+  "D4": "https://news.ycombinator.com/item?id=49624603",
+  "D5": "https://linux.do/t/topic/2746717",
+  "D6": "https://www.v2ex.com/t/1241596",
+  "D7": "https://linux.do/t/topic/2966208",
+  "D8": "https://gaindoc.com/blog/deepseek-v4-pro-flash-document-translation-test",
+  "D9": "https://openmark.ai/best-ai-for-translation",
+  "D10": "https://belindoc.com/zh/blog/deepseek-v4-translation-review",
+  "D11": "https://www.winzheng.com/en/lab/reports/translation-quality-week-44-2026",
+  "D12": "https://www.v2ex.com/t/1241496",
+  "G1": "https://news.ycombinator.com/item?id=49537553",
+  "G2": "https://x.com/HiTw93/status/2108529294616256544",
+  "G3": "https://linux.do/t/topic/3036881",
+  "G4": "https://linux.do/t/topic/3098305",
+  "G5": "https://linux.do/t/topic/3024592",
+  "G6": "https://linux.do/t/topic/2857104",
+  "G7": "https://blog.adenxie.com.cn/2026/10/14/2026-10-14-gemini-4-argon-vs-claude-opus-5-5-writing-test/",
+  "G8": "https://benchlm.ai/blog/posts/best-llm-writing",
+  "G9": "https://linux.do/t/topic/3022127",
+  "G10": "https://x.com/gkxspace/status/2095471547473682904",
+  "G11": "https://finance.sina.com.cn/roll/2026-09-07/doc-iniqyeue6335535.shtml",
+  "G12": "https://news.ycombinator.com/item?id=47074735",
+  "G13": "https://linux.do/t/topic/3016116",
+  "G14": "https://graphite.io/five-percent/research/ai-tells-gemini-4-argon-update",
+  "G16": "https://ai.google.dev/gemini-api/docs/whats-new-gemini-3.8",
+  "G17": "https://linux.do/t/topic/3080090",
+  "G18": "https://ai.google.dev/gemini-api/docs/whats-new-gemini-3.6",
+  "G19": "https://linux.do/t/topic/3138696",
+  "G20": "https://news.ycombinator.com/item?id=50073879",
+  "A1": "https://api-docs.deepseek.com/news/news260910",
+  "B1": "https://help.aliyun.com/zh/model-studio/model-pricing",
+  "R1": "https://arxiv.org/abs/2406.18665",
+  "R2": "https://arxiv.org/pdf/2305.05176",
+  "RUB": "decomposition_rubric.md"
+ },
+ "models": [
+  {
+   "id": "claude-haiku-5-5",
+   "provider": "77api",
+   "integrated": true,
+   "probe": "HTTP 200",
+   "price": {
+    "input": 0.1,
+    "output": 2.5,
+    "currency": "USD",
+    "unit": "per_1M_tokens",
+    "source": "https://docs.anthropic.com/en/docs/about-claude/pricing",
+    "verified_at": "2026-11-09",
+    "note": "输入 prompt<=100k 为 0.10，>100k 为 0.50；输出 2.50 取自表中同行（Batch 为其一半 1.25，交叉印证）；>100k 输出是否变化 UNKNOWN",
+    "basis_77api": "倍率由 Sir 2026-11-09 分组截图核对（按 key 末四位对应）"
+   },
+   "route_key_file": "77api-claude.key",
+   "route_multiplier": 1.0,
+   "route_multiplier_note": "Sir 截图核对 2026-11-09；按 key 分组倍率",
+   "effective_price": {
+    "currency": "USD",
+    "unit": "per_1M_tokens",
+    "input": 0.1,
+    "output": 2.5,
+    "semantics": "baseline_official_price_times_route_multiplier"
+   }
+  },
+  {
+   "id": "claude-opus-5-5",
+   "provider": "77api",
+   "integrated": true,
+   "probe": "HTTP 200",
+   "price": {
+    "input": 4,
+    "output": 20,
+    "currency": "USD",
+    "unit": "per_1M_tokens",
+    "source": "https://docs.anthropic.com/en/docs/about-claude/pricing",
+    "verified_at": "2026-11-09",
+    "note": "cache read 0.20",
+    "basis_77api": "倍率由 Sir 2026-11-09 分组截图核对（按 key 末四位对应）"
+   },
+   "route_key_file": "77api-claude.key",
+   "route_multiplier": 1.0,
+   "route_multiplier_note": "Sir 截图核对 2026-11-09；按 key 分组倍率",
+   "effective_price": {
+    "currency": "USD",
+    "unit": "per_1M_tokens",
+    "input": 4.0,
+    "output": 20.0,
+    "semantics": "baseline_official_price_times_route_multiplier"
+   }
+  },
+  {
+   "id": "claude-sonnet-5-5",
+   "provider": "77api",
+   "integrated": true,
+   "probe": "HTTP 200",
+   "price": {
+    "input": 2,
+    "output": 10,
+    "currency": "USD",
+    "unit": "per_1M_tokens",
+    "source": "https://docs.anthropic.com/en/docs/about-claude/pricing",
+    "verified_at": "2026-11-09",
+    "note": "主价表行未抓到；由官方 Batch 价 1/5 的 50% 折算，且与 gpt-6.1-sol 同价，需人工复核",
+    "basis_77api": "倍率由 Sir 2026-11-09 分组截图核对（按 key 末四位对应）"
+   },
+   "route_key_file": "77api-claude.key",
+   "route_multiplier": 1.0,
+   "route_multiplier_note": "Sir 截图核对 2026-11-09；按 key 分组倍率",
+   "effective_price": {
+    "currency": "USD",
+    "unit": "per_1M_tokens",
+    "input": 2.0,
+    "output": 10.0,
+    "semantics": "baseline_official_price_times_route_multiplier"
+   }
+  },
+  {
+   "id": "cosyvoice-v3.5-flash",
+   "provider": "bailian-dashscope",
+   "integrated": false,
+   "probe": "HTTP 400 Arrearage（两把 dashscope key 均如此，qwen-plus 探测，2026-11-09）；未逐模型探测",
+   "price": {
+    "input": "0.8 元",
+    "output": "not separately billed / n.a.",
+    "currency": "CNY",
+    "unit": "CNY per 10k characters",
+    "source": "https://help.aliyun.com/zh/model-studio/model-pricing [Beijing/China-mainland section: 语音合成 > CosyVoice > 华北 2（北京）]",
+    "verified_at": "2026-11-09",
+    "note": "free quota: 1 万字符"
+   },
+   "route_key_file": "dashscope.key",
+   "route_multiplier": 1.0,
+   "route_multiplier_note": "Sir 截图核对 2026-11-09；官方线路按官方价计，倍率 1",
+   "effective_price": {
+    "currency": "CNY",
+    "unit": "CNY per 10k characters",
+    "input": "0.8 元",
+    "output": "not separately billed / n.a.",
+    "semantics": "baseline_official_price_times_route_multiplier"
+   }
+  },
+  {
+   "id": "deepseek-flash",
+   "provider": "deepseek-official",
+   "integrated": true,
+   "probe": "HTTP 200",
+   "price": {
+    "input": 0.3,
+    "output": 1.2,
+    "currency": "USD",
+    "unit": "per_1M_tokens",
+    "source": "https://api-docs.deepseek.com/quick_start/pricing",
+    "verified_at": "2026-11-09",
+    "note": "peak 价；闲时(off-peak)半价 0.15/0.60；cache-hit peak 0.006"
+   },
+   "route_key_file": "deepseek-official.key",
+   "route_multiplier": 1.0,
+   "route_multiplier_note": "Sir 截图核对 2026-11-09；官方线路按官方价计，倍率 1",
+   "effective_price": {
+    "currency": "USD",
+    "unit": "per_1M_tokens",
+    "input": 0.3,
+    "output": 1.2,
+    "semantics": "baseline_official_price_times_route_multiplier"
+   }
+  },
+  {
+   "id": "deepseek-v4-pro",
+   "provider": "77api",
+   "integrated": true,
+   "probe": "HTTP 200",
+   "price": {
+    "input": 1.32,
+    "output": 3.96,
+    "currency": "USD",
+    "unit": "per_1M_tokens",
+    "source": "https://api-docs.deepseek.com/quick_start/pricing",
+    "verified_at": "2026-11-09",
+    "note": "官方牌价作基准；effective_price=官方牌价×线路倍率；工作日 9-12/14-18 实收 ×2。",
+    "basis_77api": "倍率由 Sir 2026-11-09 分组截图核对（按 key 末四位对应）"
+   },
+   "route_key_file": "api.key",
+   "route_multiplier": 0.05,
+   "route_multiplier_note": "Sir 截图核对 2026-11-09；DeepSeek 组工作日 09-12、14-18 计费 x2（此处未乘）",
+   "effective_price": {
+    "currency": "USD",
+    "unit": "per_1M_tokens",
+    "input": 0.066,
+    "output": 0.198,
+    "semantics": "baseline_official_price_times_route_multiplier"
+   },
+   "route": "77api-deepseek"
+  },
+  {
+   "id": "deepseek-v4.1-flash",
+   "provider": "77api",
+   "integrated": true,
+   "probe": "HTTP 200",
+   "price": {
+    "input": 0.3,
+    "output": 1.2,
+    "currency": "USD",
+    "unit": "per_1M_tokens",
+    "source": "https://api-docs.deepseek.com/quick_start/pricing",
+    "verified_at": "2026-11-09",
+    "note": "官方牌价作基准；effective_price=官方牌价×线路倍率；工作日 9-12/14-18 实收 ×2。",
+    "basis_77api": "倍率由 Sir 2026-11-09 分组截图核对（按 key 末四位对应）"
+   },
+   "route_key_file": "api.key",
+   "route_multiplier": 0.05,
+   "route_multiplier_note": "Sir 截图核对 2026-11-09；DeepSeek 组工作日 09-12、14-18 计费 x2（此处未乘）",
+   "effective_price": {
+    "currency": "USD",
+    "unit": "per_1M_tokens",
+    "input": 0.015,
+    "output": 0.06,
+    "semantics": "baseline_official_price_times_route_multiplier"
+   },
+   "route": "77api-deepseek"
+  },
+  {
+   "id": "gemini-3.8-flash",
+   "provider": "77api",
+   "integrated": true,
+   "probe": "HTTP 200",
+   "price": {
+    "input": 0.75,
+    "output": 3.75,
+    "currency": "USD",
+    "unit": "per_1M_tokens",
+    "source": "https://ai.google.dev/gemini-api/docs/pricing",
+    "verified_at": "2026-11-09",
+    "note": "至 2026-12-31；2027-01-01 起 1.50/7.50",
+    "basis_77api": "倍率由 Sir 2026-11-09 分组截图核对（按 key 末四位对应）"
+   },
+   "route_key_file": "77api-gemini.key",
+   "route_multiplier": 0.25,
+   "route_multiplier_note": "Sir 截图核对 2026-11-09；按 key 分组倍率",
+   "effective_price": {
+    "currency": "USD",
+    "unit": "per_1M_tokens",
+    "input": 0.1875,
+    "output": 0.9375,
+    "semantics": "baseline_official_price_times_route_multiplier"
+   }
+  },
+  {
+   "id": "gemini-4-argon",
+   "provider": "77api",
+   "integrated": false,
+   "probe": "HTTP 503",
+   "price": {
+    "input": 2,
+    "output": 10,
+    "currency": "USD",
+    "unit": "per_1M_tokens",
+    "source": "https://ai.google.dev/gemini-api/docs/latest-model",
+    "verified_at": "2026-11-09",
+    "note": "introductory 至 2026-11-30；12-01 起 4/20；Priority 档 3.60/18（至 11-30）",
+    "basis_77api": "倍率由 Sir 2026-11-09 分组截图核对（按 key 末四位对应）"
+   },
+   "route_key_file": "77api-gemini.key",
+   "route_multiplier": 0.25,
+   "route_multiplier_note": "Sir 截图核对 2026-11-09；按 key 分组倍率",
+   "effective_price": {
+    "currency": "USD",
+    "unit": "per_1M_tokens",
+    "input": 0.5,
+    "output": 2.5,
+    "semantics": "baseline_official_price_times_route_multiplier"
+   }
+  },
+  {
+   "id": "paraformer-v2",
+   "provider": "bailian-dashscope",
+   "integrated": false,
+   "probe": "HTTP 400 Arrearage（两把 dashscope key 均如此，qwen-plus 探测，2026-11-09）；未逐模型探测",
+   "price": {
+    "input": "0.00008 元/秒",
+    "output": "not separately billed / n.a.",
+    "currency": "CNY",
+    "unit": "CNY per 秒",
+    "source": "https://help.aliyun.com/zh/model-studio/model-pricing [Beijing/China-mainland section: 语音识别 > Paraformer > 华北 2（北京）]",
+    "verified_at": "2026-11-09",
+    "note": "free quota: 36,000 秒（10 小时） 每月 1 日 0 点自动发放 有效期 1 个月"
+   },
+   "route_key_file": "dashscope.key",
+   "route_multiplier": 1.0,
+   "route_multiplier_note": "Sir 截图核对 2026-11-09；官方线路按官方价计，倍率 1",
+   "effective_price": {
+    "currency": "CNY",
+    "unit": "CNY per 秒",
+    "input": "0.00008 元/秒",
+    "output": "not separately billed / n.a.",
+    "semantics": "baseline_official_price_times_route_multiplier"
+   }
+  },
+  {
+   "id": "qwen-image-3.0",
+   "provider": "bailian-dashscope",
+   "integrated": false,
+   "probe": "HTTP 400 Arrearage（两把 dashscope key 均如此，qwen-plus 探测，2026-11-09）；未逐模型探测",
+   "price": {
+    "input": "[1k] 0.02 元/张; [2k] 0.02 元/张",
+    "output": "[1k] 0.18 元/张; [2k] 0.18 元/张",
+    "currency": "CNY",
+    "unit": "CNY per 张",
+    "source": "https://help.aliyun.com/zh/model-studio/model-pricing [Beijing/China-mainland section: 图像生成 > 千问图像生成与编辑 > 华北 2（北京）]",
+    "verified_at": "2026-11-09",
+    "note": "free quota: 输入输出共 10 张"
+   },
+   "route_key_file": "dashscope.key",
+   "route_multiplier": 1.0,
+   "route_multiplier_note": "Sir 截图核对 2026-11-09；官方线路按官方价计，倍率 1",
+   "effective_price": {
+    "currency": "CNY",
+    "unit": "CNY per 张",
+    "input": "[1k] 0.02 元/张; [2k] 0.02 元/张",
+    "output": "[1k] 0.18 元/张; [2k] 0.18 元/张",
+    "semantics": "baseline_official_price_times_route_multiplier"
+   }
+  },
+  {
+   "id": "qwen3-tts-flash",
+   "provider": "bailian-dashscope",
+   "integrated": false,
+   "probe": "HTTP 400 Arrearage（两把 dashscope key 均如此，qwen-plus 探测，2026-11-09）；未逐模型探测",
+   "price": {
+    "input": "0.8 元",
+    "output": "不计费",
+    "currency": "CNY",
+    "unit": "CNY per 10k characters",
+    "source": "https://help.aliyun.com/zh/model-studio/model-pricing [Beijing/China-mainland section: 语音合成 > Qwen-TTS > 千问 3-TTS-Flash]",
+    "verified_at": "2026-11-09",
+    "note": "free quota: 1 万字符"
+   },
+   "route_key_file": "dashscope.key",
+   "route_multiplier": 1.0,
+   "route_multiplier_note": "Sir 截图核对 2026-11-09；官方线路按官方价计，倍率 1",
+   "effective_price": {
+    "currency": "CNY",
+    "unit": "CNY per 10k characters",
+    "input": "0.8 元",
+    "output": "不计费",
+    "semantics": "baseline_official_price_times_route_multiplier"
+   }
+  },
+  {
+   "id": "qwen3.7-text-embedding",
+   "provider": "bailian-dashscope",
+   "integrated": false,
+   "probe": "HTTP 400 Arrearage（两把 dashscope key 均如此，qwen-plus 探测，2026-11-09）；未逐模型探测",
+   "price": {
+    "input": "0.5 元",
+    "output": "n.a. (embedding)",
+    "currency": "CNY",
+    "unit": "CNY per 1M tokens",
+    "source": "https://help.aliyun.com/zh/model-studio/model-pricing [Beijing/China-mainland section: 文本向量 > 华北 2（北京）]",
+    "verified_at": "2026-11-09",
+    "note": "Batch half price; free quota: 100 万 Token"
+   },
+   "route_key_file": "dashscope.key",
+   "route_multiplier": 1.0,
+   "route_multiplier_note": "Sir 截图核对 2026-11-09；官方线路按官方价计，倍率 1",
+   "effective_price": {
+    "currency": "CNY",
+    "unit": "CNY per 1M tokens",
+    "input": "0.5 元",
+    "output": "n.a. (embedding)",
+    "semantics": "baseline_official_price_times_route_multiplier"
+   }
+  },
+  {
+   "id": "qwen3.7-text-embedding-flash",
+   "provider": "bailian-dashscope",
+   "integrated": false,
+   "probe": "HTTP 400 Arrearage（两把 dashscope key 均如此，qwen-plus 探测，2026-11-09）；未逐模型探测",
+   "price": {
+    "input": "0.125 元",
+    "output": "n.a. (embedding)",
+    "currency": "CNY",
+    "unit": "CNY per 1M tokens",
+    "source": "https://help.aliyun.com/zh/model-studio/model-pricing [Beijing/China-mainland section: 文本向量 > 华北 2（北京）]",
+    "verified_at": "2026-11-09",
+    "note": "Batch half price; free quota: 100 万 Token"
+   },
+   "route_key_file": "dashscope.key",
+   "route_multiplier": 1.0,
+   "route_multiplier_note": "Sir 截图核对 2026-11-09；官方线路按官方价计，倍率 1",
+   "effective_price": {
+    "currency": "CNY",
+    "unit": "CNY per 1M tokens",
+    "input": "0.125 元",
+    "output": "n.a. (embedding)",
+    "semantics": "baseline_official_price_times_route_multiplier"
+   }
+  },
+  {
+   "id": "text-embedding-v4",
+   "provider": "bailian-dashscope",
+   "integrated": false,
+   "probe": "HTTP 400 Arrearage（两把 dashscope key 均如此，qwen-plus 探测，2026-11-09）；未逐模型探测",
+   "price": {
+    "input": "0.5 元",
+    "output": "n.a. (embedding)",
+    "currency": "CNY",
+    "unit": "CNY per 1M tokens",
+    "source": "https://help.aliyun.com/zh/model-studio/model-pricing [Beijing/China-mainland section: 文本向量 > 华北 2（北京）]",
+    "verified_at": "2026-11-09",
+    "note": "Batch half price; free quota: 100 万 Token"
+   },
+   "route_key_file": "dashscope.key",
+   "route_multiplier": 1.0,
+   "route_multiplier_note": "Sir 截图核对 2026-11-09；官方线路按官方价计，倍率 1",
+   "effective_price": {
+    "currency": "CNY",
+    "unit": "CNY per 1M tokens",
+    "input": "0.5 元",
+    "output": "n.a. (embedding)",
+    "semantics": "baseline_official_price_times_route_multiplier"
+   }
+  },
+  {
+   "id": "wan2.2-i2v-flash",
+   "provider": "bailian-dashscope",
+   "integrated": false,
+   "probe": "HTTP 400 Arrearage（两把 dashscope key 均如此，qwen-plus 探测，2026-11-09）；未逐模型探测",
+   "price": {
+    "input": "not separately billed / n.a.",
+    "output": "[无声视频 / 480P] 0.10 元/秒; [无声视频 / 720P] 0.20 元/秒; [无声视频 / 1080P] 0.48 元/秒",
+    "currency": "CNY",
+    "unit": "CNY per 秒",
+    "source": "https://help.aliyun.com/zh/model-studio/model-pricing [Beijing/China-mainland section: 视频生成 > 万相-图生视频-基于首帧 > 华北 2（北京）]",
+    "verified_at": "2026-11-09",
+    "note": "free quota: 无"
+   },
+   "route_key_file": "dashscope.key",
+   "route_multiplier": 1.0,
+   "route_multiplier_note": "Sir 截图核对 2026-11-09；官方线路按官方价计，倍率 1",
+   "effective_price": {
+    "currency": "CNY",
+    "unit": "CNY per 秒",
+    "input": "not separately billed / n.a.",
+    "output": "[无声视频 / 480P] 0.10 元/秒; [无声视频 / 720P] 0.20 元/秒; [无声视频 / 1080P] 0.48 元/秒",
+    "semantics": "baseline_official_price_times_route_multiplier"
+   }
+  },
+  {
+   "id": "wan2.7-t2v",
+   "provider": "bailian-dashscope",
+   "integrated": false,
+   "probe": "HTTP 400 Arrearage（两把 dashscope key 均如此，qwen-plus 探测，2026-11-09）；未逐模型探测",
+   "price": {
+    "input": "not separately billed / n.a.",
+    "output": "[720P] 0.6 元/秒; [1080P] 1 元/秒",
+    "currency": "CNY",
+    "unit": "CNY per 秒",
+    "source": "https://help.aliyun.com/zh/model-studio/model-pricing [Beijing/China-mainland section: 视频生成 > 万相-文生视频 > 华北 2（北京）]",
+    "verified_at": "2026-11-09",
+    "note": "free quota: 无"
+   },
+   "route_key_file": "dashscope.key",
+   "route_multiplier": 1.0,
+   "route_multiplier_note": "Sir 截图核对 2026-11-09；官方线路按官方价计，倍率 1",
+   "effective_price": {
+    "currency": "CNY",
+    "unit": "CNY per 秒",
+    "input": "not separately billed / n.a.",
+    "output": "[720P] 0.6 元/秒; [1080P] 1 元/秒",
+    "semantics": "baseline_official_price_times_route_multiplier"
+   }
+  },
+  {
+   "id": "z-image-turbo",
+   "provider": "bailian-dashscope",
+   "integrated": false,
+   "probe": "HTTP 400 Arrearage（两把 dashscope key 均如此，qwen-plus 探测，2026-11-09）；未逐模型探测",
+   "price": {
+    "input": "not separately billed / n.a.",
+    "output": "关闭提示词改写（ prompt_extend=false ）：0.1 元/张 开启提示词改写（ prompt_extend=true ）：0.2 元/张",
+    "currency": "CNY",
+    "unit": "CNY per 张",
+    "source": "https://help.aliyun.com/zh/model-studio/model-pricing [Beijing/China-mainland section: 图像生成 > Z-Image > 华北 2（北京）]",
+    "verified_at": "2026-11-09",
+    "note": "free quota: 100 张"
+   },
+   "route_key_file": "dashscope.key",
+   "route_multiplier": 1.0,
+   "route_multiplier_note": "Sir 截图核对 2026-11-09；官方线路按官方价计，倍率 1",
+   "effective_price": {
+    "currency": "CNY",
+    "unit": "CNY per 张",
+    "input": "not separately billed / n.a.",
+    "output": "关闭提示词改写（ prompt_extend=false ）：0.1 元/张 开启提示词改写（ prompt_extend=true ）：0.2 元/张",
+    "semantics": "baseline_official_price_times_route_multiplier"
+   }
+  },
+  {
+   "id": "gemini-3.1-pro-preview",
+   "provider": "77api",
+   "integrated": true,
+   "probe": "HTTP 200",
+   "price": {
+    "input": null,
+    "output": null,
+    "currency": "USD",
+    "unit": "per_1M_tokens",
+    "source": "https://ai.google.dev/gemini-api/docs/pricing",
+    "verified_at": "2026-11-10",
+    "note": "Official preview price not confirmed; provisional estimate copied from Gemini Pro-class published tier, not billing evidence",
+    "basis_77api": "77api Gemini group multiplier confirmed 0.25x"
+   },
+   "route_key_file": "77api-gemini.key",
+   "route_multiplier": 0.25,
+   "route_multiplier_note": "Sir 截图核对 2026-11-09；按 77api Gemini 分组倍率。预览模型官方价格未核实。",
+   "effective_price": {
+    "currency": "USD",
+    "unit": "per_1M_tokens",
+    "input": null,
+    "output": null,
+    "semantics": "unknown official preview price; no billing estimate rendered"
+   }
+  },
+  {
+   "id": "gpt-6.1-sol",
+   "provider": "77api",
+   "integrated": true,
+   "probe": "HTTP 200",
+   "price": {
+    "input": 2,
+    "output": 10,
+    "currency": "USD",
+    "unit": "per_1M_tokens",
+    "source": "https://platform.openai.com/docs/pricing",
+    "verified_at": "2026-11-09",
+    "note": "standard tier",
+    "basis_77api": "倍率由 Sir 2026-11-09 分组截图核对（按 key 末四位对应）"
+   },
+   "route_key_file": "77api-gpt.key",
+   "route_multiplier": 0.23,
+   "route_multiplier_note": "Sir 截图核对 2026-11-09；按 key 分组倍率",
+   "effective_price": {
+    "currency": "USD",
+    "unit": "per_1M_tokens",
+    "input": 0.46,
+    "output": 2.3,
+    "semantics": "baseline_official_price_times_route_multiplier"
+   }
+  }
+ ],
+ "categories": [
+  {
+   "key": "final_gate",
+   "label": "最终手段",
+   "primary": "claude-opus-5-5",
+   "secondary": [],
+   "budget": null,
+   "reason": "总方案/连续2审不过/高危",
+   "sources": "S18,RUB",
+   "confidence": "高"
+  },
+  {
+   "key": "reasoning_planning",
+   "label": "推理规划",
+   "primary": "gpt-6.1-sol",
+   "secondary": [
+    "claude-sonnet-5-5"
+   ],
+   "budget": "gemini-3.8-flash",
+   "reason": "同价取Sol",
+   "sources": "S19",
+   "confidence": "中"
+  },
+  {
+   "key": "dev_design",
+   "label": "需求分析/架构设计",
+   "primary": "gpt-6.1-sol",
+   "secondary": [
+    "claude-sonnet-5-5"
+   ],
+   "budget": "deepseek-v4.1-flash",
+   "reason": "无专项口碑,同价取Sol;大方案走final_gate",
+   "sources": "S19",
+   "confidence": "低",
+   "prior_art_kind": "development"
+  },
+  {
+   "key": "frontend",
+   "label": "前端实现",
+   "primary": "claude-sonnet-5-5",
+   "secondary": [
+    "gemini-3.8-flash"
+   ],
+   "budget": "deepseek-v4.1-flash",
+   "reason": "前端设计参考专项榜单；价格见模型表",
+   "sources": "S1",
+   "confidence": "中",
+   "prior_art_kind": "development"
+  },
+  {
+   "key": "backend",
+   "label": "后端/系统",
+   "primary": "gpt-6.1-sol",
+   "secondary": [
+    "claude-sonnet-5-5"
+   ],
+   "budget": "deepseek-v4.1-flash",
+   "reason": "Sir指定Sol",
+   "sources": "S17",
+   "confidence": "中",
+   "prior_art_kind": "development",
+   "sir_pinned": true
+  },
+  {
+   "key": "dev_test",
+   "label": "写测试",
+   "primary": "deepseek-v4.1-flash",
+   "secondary": [
+    "gpt-6.1-sol"
+   ],
+   "budget": "deepseek-v4.1-flash",
+   "reason": "Flash+强模型复核",
+   "sources": "D3",
+   "confidence": "低",
+   "prior_art_kind": "development"
+  },
+  {
+   "key": "dev_debug",
+   "label": "调试",
+   "primary": "gpt-6.1-sol",
+   "secondary": [
+    "claude-sonnet-5-5"
+   ],
+   "budget": "deepseek-v4.1-flash",
+   "reason": "Flash难题易循环",
+   "sources": "D6",
+   "confidence": "中",
+   "prior_art_kind": "development"
+  },
+  {
+   "key": "dev_review",
+   "label": "代码审查",
+   "primary": "gpt-6.1-sol",
+   "secondary": [
+    "gemini-3.8-flash"
+   ],
+   "budget": "gemini-3.8-flash",
+   "reason": "异族交叉",
+   "sources": "D3",
+   "confidence": "中",
+   "prior_art_kind": "development"
+  },
+  {
+   "key": "dev_docs",
+   "label": "技术文档",
+   "primary": "gemini-3.8-flash",
+   "secondary": [
+    "deepseek-v4.1-flash"
+   ],
+   "budget": "deepseek-v4.1-flash",
+   "reason": "文案/README口碑好",
+   "sources": "G2",
+   "confidence": "低",
+   "prior_art_kind": "development"
+  },
+  {
+   "key": "mechanical",
+   "label": "机械批量",
+   "primary": "deepseek-v4.1-flash",
+   "secondary": [
+    "claude-haiku-5-5"
+   ],
+   "budget": "deepseek-v4.1-flash",
+   "reason": "同等胜任时参考线路折算价格；输入重且输出短时比较 Haiku",
+   "sources": "S18",
+   "confidence": "中"
+  },
+  {
+   "key": "writing_zh",
+   "label": "中文写作",
+   "primary": "gemini-3.8-flash",
+   "secondary": [
+    "gemini-4-argon"
+   ],
+   "budget": "gemini-3.8-flash",
+   "reason": "Sir指定gemini,见wr_*",
+   "sources": "G8",
+   "confidence": "中",
+   "prior_art_kind": "creative",
+   "sir_pinned": true
+  },
+  {
+   "key": "wr_outline",
+   "label": "提纲",
+   "primary": "gemini-3.8-flash",
+   "secondary": [
+    "gemini-4-argon"
+   ],
+   "budget": "deepseek-v4.1-flash",
+   "reason": "便宜够用",
+   "sources": "G16",
+   "confidence": "低",
+   "parent": "writing_zh",
+   "prior_art_kind": "creative"
+  },
+  {
+   "key": "wr_gzh",
+   "label": "公众号长文",
+   "primary": "gemini-3.8-flash",
+   "secondary": [
+    "gemini-3.8-flash",
+    "gemini-3.1-pro-preview"
+   ],
+   "budget": "gemini-3.8-flash",
+   "reason": "Gemini 同厂修订升档；不配置跨厂 GPT 备选。",
+   "sources": "G7",
+   "confidence": "中",
+   "parent": "writing_zh",
+   "prior_art_kind": "creative"
+  },
+  {
+   "key": "wr_marketing",
+   "label": "营销文案",
+   "primary": "gemini-3.8-flash",
+   "secondary": [
+    "gemini-4-argon"
+   ],
+   "budget": "gemini-3.8-flash",
+   "reason": "Tw93称最佳(1人)",
+   "sources": "G2",
+   "confidence": "中",
+   "parent": "writing_zh",
+   "prior_art_kind": "creative"
+  },
+  {
+   "key": "wr_formal",
+   "label": "正式公文",
+   "primary": "gemini-3.8-flash",
+   "secondary": [
+    "gemini-4-argon"
+   ],
+   "budget": null,
+   "reason": "几无证据;先对测",
+   "sources": "G19",
+   "confidence": "低",
+   "parent": "writing_zh",
+   "prior_art_kind": "creative"
+  },
+  {
+   "key": "wr_fiction",
+   "label": "小说创作",
+   "primary": "gemini-3.8-flash",
+   "secondary": [
+    "gemini-3.8-flash",
+    "gemini-3.1-pro-preview"
+   ],
+   "budget": "gemini-3.8-flash",
+   "reason": "Gemini 同厂修订升档；不配置跨厂 GPT 备选。",
+   "sources": "G3,G5",
+   "confidence": "中",
+   "parent": "writing_zh",
+   "prior_art_kind": "creative"
+  },
+  {
+   "key": "wr_polish",
+   "label": "润色改写/校对",
+   "primary": "gemini-3.8-flash",
+   "secondary": [
+    "gemini-4-argon",
+    "gemini-3.1-pro-preview"
+   ],
+   "budget": "gemini-3.8-flash",
+   "reason": "Gemini 同厂修订升档；不配置跨厂 GPT 备选。",
+   "sources": "G10,G9",
+   "confidence": "中",
+   "parent": "writing_zh",
+   "prior_art_kind": "creative"
+  },
+  {
+   "key": "wr_title",
+   "label": "标题",
+   "primary": "gemini-3.8-flash",
+   "secondary": [
+    "gemini-4-argon"
+   ],
+   "budget": null,
+   "reason": "UNKNOWN;多候选人选",
+   "sources": "G7",
+   "confidence": "低",
+   "parent": "writing_zh",
+   "prior_art_kind": "creative"
+  },
+  {
+   "key": "wr_summary",
+   "label": "摘要",
+   "primary": "deepseek-v4.1-flash",
+   "secondary": [
+    "gemini-3.8-flash"
+   ],
+   "budget": "deepseek-v4.1-flash",
+   "reason": "压缩类够用",
+   "sources": "D2",
+   "confidence": "低",
+   "prior_art_kind": "creative"
+  },
+  {
+   "key": "wr_script",
+   "label": "口播脚本",
+   "primary": "gemini-3.8-flash",
+   "secondary": [
+    "gemini-4-argon"
+   ],
+   "budget": null,
+   "reason": "UNKNOWN",
+   "sources": "G2",
+   "confidence": "低",
+   "parent": "writing_zh",
+   "prior_art_kind": "creative"
+  },
+  {
+   "key": "web_research",
+   "label": "联网研究",
+   "primary": "deepseek-v4.1-flash",
+   "secondary": [
+    "deepseek-v4-pro"
+   ],
+   "budget": "deepseek-v4.1-flash",
+   "reason": "Sir指定DS搜索+DS官方模型",
+   "sources": "D1,S16",
+   "confidence": "高",
+   "sir_pinned": true
+  },
+  {
+   "key": "rs_search",
+   "label": "检索",
+   "primary": "deepseek-v4.1-flash",
+   "secondary": [
+    "deepseek-v4-pro"
+   ],
+   "budget": "deepseek-v4.1-flash",
+   "reason": "API实测200",
+   "sources": "D1",
+   "confidence": "高",
+   "parent": "web_research"
+  },
+  {
+   "key": "rs_read",
+   "label": "阅读摘要",
+   "primary": "deepseek-v4.1-flash",
+   "secondary": [
+    "deepseek-v4-pro"
+   ],
+   "budget": "deepseek-v4.1-flash",
+   "reason": "读取原文后核对来源和日期",
+   "sources": "D1",
+   "confidence": "中",
+   "parent": "web_research"
+  },
+  {
+   "key": "rs_conclude",
+   "label": "对比分析/结论",
+   "primary": "deepseek-v4.1-flash",
+   "secondary": [
+    "deepseek-v4-pro"
+   ],
+   "budget": "deepseek-v4.1-flash",
+   "reason": "研究结论参考模型研究报告；中文成稿走wr_*",
+   "sources": "D5",
+   "confidence": "低",
+   "parent": "web_research"
+  },
+  {
+   "key": "translation",
+   "label": "翻译",
+   "primary": "deepseek-v4.1-flash",
+   "secondary": [
+    "deepseek-v4-pro"
+   ],
+   "budget": "deepseek-v4.1-flash",
+   "reason": "Sir 指定 77api DeepSeek；细节见模型研究报告",
+   "sources": "D8,D9",
+   "confidence": "中",
+   "sir_pinned": true
+  },
+  {
+   "key": "vision",
+   "label": "看图/OCR",
+   "primary": "gemini-3.8-flash",
+   "secondary": [
+    "gpt-6.1-sol"
+   ],
+   "budget": "deepseek-v4.1-flash",
+   "reason": "OCR可qwen-vl-ocr(需充值)",
+   "sources": "S9,B1",
+   "confidence": "中"
+  },
+  {
+   "key": "image_gen",
+   "label": "出图/改图",
+   "primary": "qwen-image-3.0",
+   "secondary": [
+    "z-image-turbo"
+   ],
+   "budget": "z-image-turbo",
+   "reason": "需充值;未测",
+   "sources": "B1",
+   "confidence": "低",
+   "prior_art_kind": "creative"
+  },
+  {
+   "key": "video_gen",
+   "label": "视频",
+   "primary": "wan2.7-t2v",
+   "secondary": [
+    "wan2.2-i2v-flash"
+   ],
+   "budget": "wan2.2-i2v-flash",
+   "reason": "需充值;未测",
+   "sources": "B1",
+   "confidence": "低",
+   "prior_art_kind": "creative"
+  },
+  {
+   "key": "speech",
+   "label": "语音合成/识别",
+   "primary": "cosyvoice-v3.5-flash",
+   "secondary": [
+    "paraformer-v2"
+   ],
+   "budget": "qwen3-tts-flash",
+   "reason": "TTS/ASR需充值;未测",
+   "sources": "B1",
+   "confidence": "低"
+  },
+  {
+   "key": "embedding",
+   "label": "向量/重排",
+   "primary": "text-embedding-v4",
+   "secondary": [
+    "qwen3.7-text-embedding"
+   ],
+   "budget": "qwen3.7-text-embedding-flash",
+   "reason": "需充值;rerank用qwen3-rerank",
+   "sources": "B1",
+   "confidence": "低"
+  }
+ ],
+ "version": "v2"
+}

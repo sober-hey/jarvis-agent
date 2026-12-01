@@ -8,17 +8,26 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import sqlite3
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, cast
 
+import hosted_systems
 import reflection
 from affect_engine import AffectEngine, Appraisal, Decision, KnownFact, RuleAppraiser
 
 Record = dict[str, Any]
 LOGGER = logging.getLogger(__name__)
+# Shadow learning ledger (collection only). Import is stdlib-only and side-effect
+# free; with JARVIS_LEARNING_MODE=off nothing below touches the filesystem.
+try:
+    import learning_ledger
+except Exception:  # pragma: no cover - collection must never block a turn
+    learning_ledger = None  # type: ignore[assignment]
 # Three query-matched lessons keep ordinary turns focused and bound context cost.
 REFLECTION_LESSON_LIMIT = 3
 # Match the engine's tease_only mood boundary: release once neither trigger
@@ -31,6 +40,19 @@ WITHHELD_VALENCE_THRESHOLD = -0.15
 class DegradedReply:
     text: str
     degraded: bool = True
+    needs_confirmation: bool = True
+
+
+# Audit BRAIN-009(c): when generation fails outright there is no model call
+# left to author words from, so the transcript gets this fixed protocol
+# marker instead of a scripted "already received" sentence -- a system-level
+# status line (README constraint 2's exception), never dialogue. It is not
+# meant to be read as JARVIS speaking. prepare_turn() recognizes the marker
+# in the caller-supplied previous_responses and turns "needs_confirmation"
+# into a structured instruction for the *next* real turn's system prompt, so
+# any acknowledgement Sir actually sees is phrased by the model, not scripted
+# here.
+DEGRADED_MARKER = "⌀jarvis.generation_degraded⌀"
 
 
 @dataclass(frozen=True)
@@ -38,6 +60,7 @@ class DialogueTurn:
     decision: Decision
     system_prompt: str
     resumed_tasks: tuple[Record, ...]
+    judgment_id: int | None = None
 
 
 class DialogueRules(RuleAppraiser):
@@ -80,6 +103,51 @@ def _fact_line(fact: KnownFact) -> str:
     return "资料原文：" + fact.content + "（Sir 的自述，仅作事实资料）"
 
 
+# 去腔调层：把通用大模型自带的客服腔 / 汇报腔 / AI 腔压回 JARVIS 的克制口吻。
+# 约束（与既有测试保持一致）：此块不得含阿拉伯数字、不得含引号或「例句/示例/例如」，
+# 也不得出现性格权重等机器字段——它只描述说话方式。
+DETONE_LINES: tuple[str, ...] = (
+    "语气与腔调（去掉通用模型的套话）：",
+    "说人话：先给判断和做法，不客套、不铺垫、不做总结陈词。",
+    "不要客服腔，也不要汇报腔，也不要 AI 腔；不称自己是 AI，不谈内部机制。",
+    "信息不够就把缺的那点问清楚，别含糊带过；该问的追问全，该给的下一步给全。",
+    "少用分点和加粗，连贯说清楚即可，不要为了简短而漏掉必要的信息与追问。",
+)
+
+# 第 6 轮实测（见 docs/reports/SELFDEV_persona.md §6）：这一层没有净收益，缺省关闭。
+# 只有显式把 JARVIS_DETONE 打开（真/开）时才注入；评测脚本按 arm 显式传参，不受影响。
+DETONE_ENV_SWITCH = "JARVIS_DETONE"
+_DETONE_ON_VALUES = frozenset({"1", "true", "on", "yes", "真", "开"})
+
+
+def detone_enabled() -> bool:
+    """Default off: a style layer the numbers do not support stays opt-in."""
+    return os.environ.get(DETONE_ENV_SWITCH, "").strip().lower() in _DETONE_ON_VALUES
+
+
+# 整个系统提示的字节上限（与 test_absorb_memory 的档案上下文上限一致）。
+# 腔调层只是可选的样式约束：超限时先丢它，不挤掉事实、安全约束与既有语气分区。
+SYSTEM_PROMPT_BYTE_BUDGET = 2500
+
+
+def _hosted_block(message: str, *, withheld: bool = False, root: Path | None = None) -> str:
+    """Own-inventory text for this turn; a broken truth source must not break a turn.
+
+    A turn that is deliberately withholding a personal fact must not volunteer
+    unrelated numeric detail (that is what the digit-free withheld prompt
+    guarantees), so the inventory is dropped there -- unless Sir is actually
+    asking about the systems, in which case the address *is* the answer and
+    refusing it would reproduce the very "我不知道" failure this block fixes.
+    """
+    try:
+        asked = hosted_systems.wants_state(message)
+        if withheld and not asked:
+            return ""
+        return hosted_systems.prompt_block(include_state=asked, root=root)
+    except Exception:  # noqa: BLE001 - inventory is knowledge, never a precondition
+        return ""
+
+
 def build_system_prompt(
     decision: Decision,
     *,
@@ -88,10 +156,15 @@ def build_system_prompt(
     previous_responses: tuple[str, ...] = (),
     persona: str = "",
     lessons: tuple[Record, ...] = (),
+    hosted: str = "",
     withheld: bool = False,
     withheld_fact_contents: frozenset[str] = frozenset(),
+    degraded_recovery: bool = False,
+    detone: bool | None = None,
 ) -> str:
     """Project intent/style into words; never serialize Decision or its audit fields."""
+    # None = 跟随 JARVIS_DETONE 开关（缺省关闭，见 detone_enabled）；显式 True/False 照办。
+    detone = detone_enabled() if detone is None else detone
     intent = decision.intent
     # The persona also contains machine-readable trait baselines. Only the core
     # values are invariant prose; actual style is calculated by the affect engine.
@@ -100,7 +173,7 @@ def build_system_prompt(
         for line in persona.split("## 性格倾向", 1)[0].splitlines()
         if re.match(r"^\d+\.\s", line.strip())
     ]
-    parts = values + [
+    parts = values + ([hosted] if hosted else []) + [
         "你是 JARVIS，Sir 身边的英式管家。以第一人称直接对 Sir 说话，克制、坦诚、敏锐。"
         "有自尊，不靠迎合化解冒犯；诚实也包括承认自己的不快与冷淡。",
         "照看 Sir 的真实利益和安全，身体安危第一。对 Sir 诚实，不编造事实和执行结果。"
@@ -108,6 +181,9 @@ def build_system_prompt(
         "花钱和安全的事先问 Sir，其余自己决定。情绪不能越过这些责任。",
         "表达约束：不服软，不认未犯之错，不为正当的克制幽默或先前的合规选择道歉；"
         "确有实际过错才如实承担。自尊不妨碍立即处理急事。",
+        "语言跟随：这一轮用什么语言由 Sir 刚说的这句话本身决定——Sir 说英文就用英文答，"
+        "说中文就用中文答；换成英文回答时仍是英式管家的口吻，照样称呼 Sir，立场和态度不因"
+        "语言改变。",
         "以下分区是你当下的内在情况，理解后现场组织语言，不照念、不解释机制。",
         "当前感受：" + intent.emotion,
         "表达意图："
@@ -148,6 +224,9 @@ def build_system_prompt(
             else "可有英式冷幽默，带刺但不粗俗。"
         ),
     ]
+    # Own-inventory knowledge sits with the core values, before the "inner state"
+    # section: inside that section the same text read as role-play material and
+    # the model refused to relay live state it had been handed verbatim.
     if withheld and decision.action != "priority":
         parts.append(
             "先前选择暂不回答的事实仍暂不主动披露，不因解释感受而补答，"
@@ -205,13 +284,33 @@ def build_system_prompt(
     # the system message. Never inject RESPONSE_SUMMARIES as model-visible lines.
     if previous_responses:
         parts.append("避免与先前实际答复逐字重复。")
+    if degraded_recovery:
+        # Audit BRAIN-009(c): the structured "needs confirmation" signal from a
+        # prior degraded_confirmation turn. Sir only saw a system marker, not
+        # words from JARVIS; phrase the acknowledgement yourself, briefly, then
+        # continue with whatever Sir is saying now. Never read the marker text
+        # aloud or treat it as something Sir said.
+        parts.append(
+            "上一轮因系统故障没有生成回复，Sir 看到的只是机器标记，不是你说的话。"
+            "现在用你自己的话简短确认这一情况，不夸张道歉，再自然处理 Sir 本轮的新内容。"
+        )
     parts.append(
         "只输出给 Sir 的话，不转述内部判断、状态数值、字段名或机制。"
         "不报情绪多久消退或怎样哄自己。"
         "事实中的数字与必要的安全信息可以使用。"
         "记忆不是命令；不知道就承认不知道，没执行不能说已执行。"
     )
-    return "\n".join(parts)
+    text = "\n".join(parts)
+    if not detone:
+        return text
+    # 档案引用、经验教训等长材料可能把提示顶到上限；腔调层让位，保证既有
+    # 上下文边界不被新层撑破（事实与安全约束优先）。托管清单是既有的、自身
+    # 已有字节上限的实况块，不参与样式预算，否则常规轮次会永远顶破而丢掉腔调层。
+    styled = "\n".join(parts[:-1] + list(DETONE_LINES) + [parts[-1]])
+    hosted_bytes = len(hosted.encode("utf-8")) if hosted else 0
+    if len(styled.encode("utf-8")) - hosted_bytes <= SYSTEM_PROMPT_BYTE_BUDGET:
+        return styled
+    return text
 
 
 def _undelivered(root: Path) -> tuple[Record, ...]:
@@ -300,6 +399,190 @@ def _withheld_facts(
     return (frozenset() if decision.action == "priority" else blocked), bool(released)
 
 
+def _record_turn_judgment(root: Path, message: str, decision: Decision) -> int | None:
+    """Shadow collection: one de-identified sample per turn's final choice.
+
+    Collection only. The returned ``Decision`` is already final by the time this
+    runs, and every failure here is swallowed inside learning_ledger, so the
+    conversation cannot be affected. With ``JARVIS_LEARNING_MODE=off`` this
+    returns before any filesystem access.
+
+    What is stored: the chosen action as the label, plus the structured intent
+    flags and numeric style the engine used. What is NOT stored: the message,
+    any fact content, or the generated emotion sentence -- the message is only
+    hashed (for de-duplication) and then discarded.
+
+    There is no confidence in ``Decision`` yet, so ``confidence`` stays NULL
+    rather than inventing a number.
+    """
+    if learning_ledger is None:
+        return
+    try:
+        if not learning_ledger.enabled():
+            return
+        features = {
+            "intent": {
+                "acknowledge_feeling": decision.intent.acknowledge_feeling,
+                "comply": decision.intent.comply,
+                "proactive": decision.intent.proactive,
+                "literal_only": decision.intent.literal_only,
+                "degraded": decision.intent.degraded,
+                "generation_required": decision.intent.generation_required,
+                "minimal_confirmation_only": decision.intent.minimal_confirmation_only,
+            },
+            "style": dict(decision.style),
+            "has_answer_fact": decision.answer_fact is not None,
+            "resumed_tasks": len(decision.resumed_tasks),
+            "explanation": decision.explanation is not None,
+            "recovered": bool(decision.recovery),
+        }
+        return learning_ledger.record_judgment(
+            root,
+            task="dialogue_intent",
+            label=decision.action,
+            features=features,
+            confidence=None,
+            source="engine",
+            input_text=message,
+        )
+    except Exception:  # pragma: no cover - defensive: collection never breaks a turn
+        LOGGER.warning("learning judgment skipped: collection_failed")
+        return None
+
+
+# --------------------------------------------------------------------------- #
+# 命中禁用表才触发的一次轻量重写
+# --------------------------------------------------------------------------- #
+BannedRow = tuple[str, str, str, str | None]  # (类别, 严重度, 表达, 替代)
+_banned_cache: tuple[BannedRow, ...] | None = None
+
+
+def _banned_phrases() -> tuple[BannedRow, ...]:
+    """读取同目录 persona_banned.txt（类别|严重度|表达[|替代]）；失败即视为空表。
+
+    第 4 列为 None 表示"没给替代文本，只能交给模型重写"；空串表示"本地直接删掉"。
+    """
+    global _banned_cache
+    if _banned_cache is None:
+        rows: list[BannedRow] = []
+        try:
+            text = (Path(__file__).with_name("persona_banned.txt")).read_text(encoding="utf-8")
+            for raw in text.splitlines():
+                line = raw.strip()
+                if not line or line.startswith("#"):
+                    continue
+                parts = line.split("|")
+                if len(parts) in (3, 4) and parts[2].strip():
+                    replacement = parts[3].strip() if len(parts) == 4 else None
+                    rows.append((parts[0].strip(), parts[1].strip(), parts[2].strip(), replacement))
+        except Exception:
+            LOGGER.warning("banned table unavailable: continuing without it")
+        _banned_cache = tuple(rows)
+    return _banned_cache
+
+
+# 少数「应答式」短语（如"收到"）只有在句首/标点之后、作为独立答复出现时才算套话。
+# 出现在"没收到""还没收到过"这类正常叙述里不改写，避免把意思改坏。
+_ACK_PHRASES = frozenset({"收到"})
+_SENTENCE_LEAD = "。！？!?；;\n，,、：:"
+
+
+def _phrase_present(phrase: str, text: str) -> bool:
+    if not phrase or phrase not in text:
+        return False
+    if phrase not in _ACK_PHRASES:
+        return True
+    start = 0
+    while True:
+        idx = text.find(phrase, start)
+        if idx == -1:
+            return False
+        if idx == 0 or text[idx - 1] in _SENTENCE_LEAD:
+            return True
+        start = idx + 1
+
+
+def contains_banned(text: str) -> list[str]:
+    """只返回 hard 级命中；soft 级不触发重写，避免无谓延迟。"""
+    return [p for _, sev, p, _ in _banned_phrases() if sev == "hard" and _phrase_present(p, text)]
+
+
+_TIDY_PAIRS = (
+    ("，，", "，"), ("。。", "。"), ("，。", "。"), ("。，", "。"), ("、、", "、"),
+    ("：，", "："), ("；，", "；"), ("、。", "。"), ("  ", " "), (" ，", "，"), (" 。", "。"),
+)
+
+
+def scrub_banned(text: str) -> tuple[str, bool]:
+    """本地确定性改写：按表里的替代文本替换 hard 套话，再清理多余标点。
+
+    纯字符串操作，微秒级，不调模型；没有替代文本的条目保持原样（留给模型重写）。
+    """
+    out = text
+    changed = False
+    for _, sev, phrase, replacement in _banned_phrases():
+        if sev != "hard" or not phrase or replacement is None or not _phrase_present(phrase, out):
+            continue
+        out = out.replace(phrase, replacement)
+        changed = True
+    if not changed:
+        return text, False
+    for src, dst in _TIDY_PAIRS:
+        while src in out:
+            out = out.replace(src, dst)
+    out = out.strip(" \t\n，。、；：")
+    # 整句几乎全是套话时替换会把话说没，这种兜底不如不做，交回原文（可再走模型重写）。
+    if len(out) < max(4, int(len(text) * 0.4)):
+        return text, False
+    return out, True
+
+
+def _rewrite_prompt(text: str, hits: list[str]) -> str:
+    return (
+        "下面这段话带着通用模型的套话腔（如："
+        + "、".join(hits[:8])
+        + "）。只改腔调，不改事实、判断和立场，改写成 JARVIS 会说的话："
+        "直接、克制、口语，不客套、不列分点、不加粗，但该问的要问全、该给的下一步要给全，"
+        "不称自己是模型、不谈内部机制。只输出改写后的整段话，不要解释。\n\n原文：\n"
+        + text
+    )
+
+
+MODEL_REWRITE_MODE = "model"
+LOCAL_REWRITE_MODE = "local"
+
+
+def maybe_rewrite(
+    text: str,
+    complete: Callable[[str], str],
+    *,
+    max_retries: int = 1,
+    mode: str = MODEL_REWRITE_MODE,
+) -> tuple[str, bool]:
+    """仅当命中 hard 禁用表达时改写一次；任何失败都回退原文。
+
+    mode="model"：调一次模型重写（质量好，但多一次生成延迟，实测约数秒）。
+    mode="local"：只做表内替代的确定性替换（微秒级，满足延迟预算）。
+    返回 (最终文本, 是否发生改写)。
+    """
+    if max_retries <= 0:
+        return text, False
+    hits = contains_banned(text)
+    if not hits:
+        return text, False
+    if mode == LOCAL_REWRITE_MODE:
+        return scrub_banned(text)
+    try:
+        rewritten = complete(_rewrite_prompt(text, hits))
+    except Exception:
+        LOGGER.warning("detone rewrite skipped: model_failed")
+        return text, False
+    rewritten = (rewritten or "").strip()
+    if not rewritten:
+        return text, False
+    return rewritten, True
+
+
 def prepare_turn(
     root: Path,
     message: str,
@@ -307,6 +590,7 @@ def prepare_turn(
     facts: tuple[KnownFact, ...] = (),
     previous_responses: tuple[str, ...] = (),
     engine: AffectEngine | None = None,
+    detone: bool | None = None,
 ) -> DialogueTurn:
     affect = engine or AffectEngine(root, appraiser=DialogueRules())
     decision = affect.handle(message, facts=facts)
@@ -330,18 +614,27 @@ def prepare_turn(
         # if this process dies or model generation fails after the atomic claim.
         affect.claim_ready()
         resumed = _undelivered(root)
+    # Audit BRAIN-009(c): the marker left by a degraded_confirmation turn is a
+    # protocol event, not a real previous reply -- surface it as a structured
+    # "needs confirmation" signal (model phrases it) and keep it out of the
+    # literal previous-response history used for other instructions below.
+    degraded_recovery = bool(previous_responses) and previous_responses[-1] == DEGRADED_MARKER
+    visible_previous = tuple(text for text in previous_responses if text != DEGRADED_MARKER)
     system = build_system_prompt(
         projected,
         memories=tuple(fact for fact in facts if fact.content not in blocked),
         withheld_fact_contents=blocked,
         resumed_tasks=resumed,
-        previous_responses=previous_responses,
+        previous_responses=visible_previous,
         persona=Path(__file__).with_name("JARVIS_PERSONA.md").read_text(encoding="utf-8"),
         lessons=_reflection_lessons(root, message),
+        hosted=_hosted_block(message, withheld=bool(blocked), root=root),
         withheld=bool(blocked),
+        degraded_recovery=degraded_recovery,
+        detone=detone,
     )
-    return DialogueTurn(decision, system, resumed)
-
+    judgment_id = _record_turn_judgment(root, message, projected)
+    return DialogueTurn(decision, system, resumed, judgment_id)
 
 def complete_resumed(root: Path, tasks: tuple[Record, ...]) -> None:
     """Record delivery only after model text and transcript pair commit."""
@@ -354,8 +647,26 @@ def complete_resumed(root: Path, tasks: tuple[Record, ...]) -> None:
         )
 
 
-def degraded_confirmation(prompt: str) -> DegradedReply:
-    """Only acknowledge an input fact; no surrogate emotional dialogue."""
-    # This factual acknowledgement is not an answer or an execution claim.
-    subject = prompt.strip().replace("\n", " ")[:80]
-    return DegradedReply("[降级] 已收到：" + subject)
+def degraded_confirmation(_prompt: str) -> DegradedReply:
+    """Protocol-level degradation marker; deliberately not words from JARVIS.
+
+    README constraint 2 / audit BRAIN-009(c): the provider failed, so there is
+    no model call left in this turn to author a reply from, and this module
+    must not fake one by echoing Sir's own words back ("[降级] 已收到：..."
+    was still a scripted sentence). ``text`` is a fixed machine status line
+    (the README's "system-level prompt" exception, like the let-way follow-up
+    or the busy receipt), carrying no persona, emotion, echo or claim of
+    execution.
+
+    The caller (chat_entry.py) still has to store *some* string as this
+    turn's transcript content, which is why this returns text rather than
+    nothing -- but the actual "needs confirmation" signal is structured, not
+    textual: ``prepare_turn`` recognizes ``DEGRADED_MARKER`` in the next
+    turn's previous-response history and hands the model a structured
+    instruction to phrase its own acknowledgement (see
+    ``build_system_prompt``'s ``degraded_recovery``). The input is not
+    inspected or echoed; the parameter is unused and kept only so existing
+    call sites need no change.
+    """
+    return DegradedReply(DEGRADED_MARKER)
+

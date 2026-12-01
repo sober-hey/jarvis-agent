@@ -1,5 +1,7 @@
 'use strict';
 (() => {
+  // 统一入口把本页挂在 /chat/ 下（nginx 已剥前缀）；直连 127.0.0.1:8767 时退化为 ''。
+  const APP_BASE = new URL('.', location.href).pathname.replace(/\/$/, '');
   const form = document.querySelector('#task-form'), file = document.querySelector('#task-file');
   const instruction = document.querySelector('#task-instruction'), processing = document.querySelector('#task-processing');
   const notice = document.querySelector('#task-notice'), list = document.querySelector('#task-list'), submit = document.querySelector('#task-submit');
@@ -12,14 +14,14 @@
     return value;
   }
   async function resume(id) {
-    try { await api('/api/tasks/'+id+'/resume', {}); notice.textContent = '已请求恢复；已有模型调用不会重发。'; await refresh(); }
+    try { await api(APP_BASE + '/api/tasks/'+id+'/resume', {}); notice.textContent = '已请求恢复；已有模型调用不会重发。'; await refresh(); }
     catch (e) { notice.textContent = e.message; }
   }
   async function refresh() {
     if (loading) return;
     loading = true;
     try {
-      const data = await api('/api/tasks');
+      const data = await api(APP_BASE + '/api/tasks');
       list.replaceChildren();
       for (const task of data.tasks) {
         if (!/^chain-[a-f0-9]{64}$/.test(task.task_id)) continue;
@@ -29,7 +31,7 @@
         const progress = document.createElement('progress'); progress.max=100; progress.value=task.progress; progress.setAttribute('aria-label','任务进度');
         row.append(title,status,progress);
         if (task.status === 'completed') {
-          const link = document.createElement('a'); link.href='/api/tasks/'+task.task_id+'/download'; link.download=task.task_id+'.md'; link.textContent='下载结果'; row.append(link);
+          const link = document.createElement('a'); link.href=APP_BASE + '/api/tasks/'+task.task_id+'/download'; link.download=task.task_id+'.md'; link.textContent='下载结果'; row.append(link);
         } else {
           const button = document.createElement('button'); button.type='button'; button.textContent='恢复 / 核对结果'; button.disabled=task.active; button.addEventListener('click',()=>resume(task.task_id)); row.append(button);
         }
@@ -53,7 +55,7 @@
       if (old) { pending=JSON.parse(old); if (pending.signature!==signature) throw new Error('上次上传结果未确认。请先刷新任务列表核对；如需新任务请清除此标签页的上传暂存。'); }
       else { pending={signature,key:crypto.randomUUID()}; sessionStorage.setItem('jarvis.upload.pending.v1',JSON.stringify(pending)); }
       const encoded=await new Promise((resolve,reject)=>{ const reader=new FileReader(); reader.onerror=reject; reader.onload=()=>resolve(reader.result.split(',')[1]); reader.readAsDataURL(selected); });
-      const task=await api('/api/tasks',{request_key:pending.key,filename:selected.name,content_base64:encoded,processing:processing.value,instruction:instruction.value});
+      const task=await api(APP_BASE + '/api/tasks',{request_key:pending.key,filename:selected.name,content_base64:encoded,processing:processing.value,instruction:instruction.value});
       sessionStorage.removeItem('jarvis.upload.pending.v1');
       notice.textContent='资料已保存，正在启动真实模型处理。';
       await resume(task.task_id);

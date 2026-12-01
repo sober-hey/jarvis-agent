@@ -9,6 +9,8 @@ No model or work is executed; reported progress is not verified task success.
 
 from __future__ import annotations
 
+import os
+
 import json
 import logging
 import math
@@ -69,7 +71,8 @@ class GoalTracker(PrivateStore):
 
     def __init__(self, data_root: Path, mind_store: MindStore) -> None:
         root = Path(data_root)
-        if Path(mind_store.path) != root / "mind.db":
+        # 2026-11-16 自查：按真实路径比较（validate_root 会规范化，字符串必然不等）。
+        if os.path.realpath(str(mind_store.path)) != os.path.realpath(str(Path(root) / "mind.db")):
             raise ValueError("MindStore must belong to the goal data root")
         super().__init__(root, "goals.db")
         self.data_root = self.root
@@ -295,11 +298,52 @@ class GoalTracker(PrivateStore):
         return {"goal_id": goal_id, "progress": progress, "completed": completed}
 
     def list_active_goals(self) -> list[Record]:
+        items_view = self._active_goals_from_items()
+        if items_view is not None:
+            return items_view
         with self.connection() as db:
             rows = db.execute(
                 "SELECT * FROM goals WHERE completed=0 ORDER BY created_at DESC,goal_id DESC"
             ).fetchall()
             return [self._status(row) for row in rows]
+
+    def _active_goals_from_items(self) -> list[Record] | None:
+        """JARVIS_ITEMS_MODE active 时改读 items.db 的 long_goal；否则返回 None 走旧路径。"""
+        try:
+            from mode_flags import active as _items_active
+
+            if not _items_active("JARVIS_ITEMS_MODE"):
+                return None
+        except Exception:  # noqa: BLE001
+            return None
+        items_db = Path(self.data_root) / "state" / "items" / "items.db"
+        if not items_db.exists():
+            return None
+        import sqlite3
+
+        with sqlite3.connect(items_db.as_uri() + "?mode=ro", uri=True) as db:
+            db.row_factory = sqlite3.Row
+            rows = db.execute(
+                "SELECT item_id,title,status,attrs_json,created_at FROM items "
+                "WHERE type='long_goal' AND status IN ('active','waiting','blocked') "
+                "ORDER BY created_at DESC"
+            ).fetchall()
+        out: list[Record] = []
+        for row in rows:
+            try:
+                attrs = json.loads(row["attrs_json"] or "{}")
+            except Exception:  # noqa: BLE001
+                attrs = {}
+            out.append({
+                "goal_id": row["item_id"],
+                "goal": row["title"],
+                "progress": float(attrs.get("progress", 0.0)),
+                "completed": False,
+                "success_criteria": attrs.get("success_criteria", []),
+                "notes": [],
+                "created_at": row["created_at"],
+            })
+        return out
 
     def complete(self, goal_id: str, summary: str = "") -> Record:
         """Manually complete and audit once; conflicting repeat summaries fail."""

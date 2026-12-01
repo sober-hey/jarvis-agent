@@ -1,0 +1,34 @@
+# Learning dependencies: SetFit (few-shot classification) and Chronos (time-series).
+#
+# Install into the engine virtualenv:
+#   python3 -m pip install --require-hashes -r packaging/requirements-learning.txt
+#
+# Hashes below must be pinned before production use.  The placeholder
+# values are intentional: run
+#   pip download setfit==0.9.0 chronos-forecasting==1.4.0 --no-deps -d /tmp/pkgs
+#   sha256sum /tmp/pkgs/*.whl
+# and replace FILL_HASH_BEFORE_INSTALL with the real sha256 values, adding the
+# source URL and date as a comment.  Then re-run with --require-hashes.
+#
+# Pass --allow-unhashed to scripts/install_learning.sh to skip this check
+# during initial bootstrapping (prints a loud warning).
+#
+# Torch is a transitive requirement of both libraries.  CPU-only is sufficient
+# for JARVIS (no GPU).  Pin the exact torch wheel for your platform in a
+# separate requirements-torch-cpu.txt and install it first.
+#
+# License notes (unverified in offline environment -- review before deployment):
+#   setfit             Apache-2.0
+#   chronos-forecasting Apache-2.0
+#   sentence-transformers (pulled by setfit) Apache-2.0
+#   Amazon Chronos model weights: separate HuggingFace model card terms
+#
+setfit==0.9.0 \
+    --hash=sha256:FILL_HASH_BEFORE_INSTALL
+# Source: https://pypi.org/project/setfit/0.9.0/
+# Hash date: pending first download
+
+chronos-forecasting==1.4.0 \
+    --hash=sha256:FILL_HASH_BEFORE_INSTALL
+# Source: https://pypi.org/project/chronos-forecasting/1.4.0/
+# Hash date: pending first download

@@ -1,0 +1,943 @@
+<!doctype html><html><body>
+<table>
+<thead style="background-color: #f2f2f2;">
+    <tr>
+      <th style="padding: 8px; width: 40px; text-align: center; vertical-align: middle;">
+        <input type="checkbox" id="select-all-checkbox" style="display: none; cursor: pointer; vertical-align: middle;" />
+      </th> <!-- Header checkbox added here -->
+      <th style="padding: 8px; text-align: left;">Model</th>
+      <th style="padding: 8px; text-align: center; width: 25%">Percent correct</th>
+      <th style="padding: 8px; text-align: center; width: 25%">Cost</th>
+      <th style="padding: 8px; text-align: left;" class="col-command">Command</th>
+      <th style="padding: 8px; text-align: center; width: 10%" class="col-conform">Correct edit format</th>
+      <th style="padding: 8px; text-align: left; width: 10%" class="col-edit-format">Edit Format</th>
+    </tr>
+  </thead>
+<tbody>
+<tr id="main-row-0">
+        <td style="padding: 8px; text-align: center; vertical-align: middle;">
+          <button class="toggle-details" data-target="details-0" style="background: none; border: none; cursor: pointer; font-size: 16px; padding: 0; vertical-align: middle;">▶</button>
+          <input type="checkbox" class="row-selector" data-row-index="0" style="display: none; cursor: pointer; vertical-align: middle;" />
+        </td>
+        <td style="padding: 8px;"><span>gpt-5 (high)</span></td>
+        <td class="bar-cell">
+          <div class="bar-viz" style="width: 88.0%; background-color: rgba(40, 167, 69, 0.3); border-right: 1px solid rgba(40, 167, 69, 0.5);"></div>
+          <span>88.0%</span>
+        </td>
+        <td class="bar-cell cost-bar-cell">
+          
+          <div class="bar-viz cost-bar" data-cost="29.0829" data-max-cost="186.4958" style="width: 0%; background-color: rgba(13, 110, 253, 0.3); border-right: 1px solid rgba(13, 110, 253, 0.5);"></div>
+          
+          
+          <span>$29.08</span>
+        </td>
+        <td style="padding: 8px;" class="col-command"><span><code>aider --model openai/gpt-5</code></span></td>
+        <td style="padding: 8px; text-align: center;" class="col-conform"><span>91.6%</span></td>
+        <td style="padding: 8px;" class="col-edit-format"><span>diff</span></td>
+      </tr>
+<tr class="details-row" id="details-0" style="display: none; background-color: #f9f9f9;">
+        <td colspan="7" style="padding: 15px; border-bottom: 1px solid #ddd;">
+          <ul style="margin: 0; padding-left: 20px; list-style: none; border-bottom: 1px solid #ddd;">
+            
+              
+                <li><strong>
+                  
+                    Dirname
+                  
+                  :</strong>
+                  2025-08-23-15-47-21--gpt-5-high
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Test cases
+                  
+                  :</strong>
+                  225
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Model
+                  
+                  :</strong>
+                  gpt-5 (high)
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Edit format
+                  
+                  :</strong>
+                  diff
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Commit hash
+                  
+                  :</strong>
+                  32faf82
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Reasoning effort
+                  
+                  :</strong>
+                  high
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Pass rate 1
+                  
+                  :</strong>
+                  52.0
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Pass rate 2
+                  
+                  :</strong>
+                  88.0
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Pass num 1
+                  
+                  :</strong>
+                  117
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Pass num 2
+                  
+                  :</strong>
+                  198
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Percent cases well formed
+                  
+                  :</strong>
+                  91.6
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Error outputs
+                  
+                  :</strong>
+                  23
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Num malformed responses
+                  
+                  :</strong>
+                  22
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Num with malformed responses
+                  
+                  :</strong>
+                  19
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    User asks
+                  
+                  :</strong>
+                  96
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Lazy comments
+                  
+                  :</strong>
+                  3
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Syntax errors
+                  
+                  :</strong>
+                  0
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Indentation errors
+                  
+                  :</strong>
+                  0
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Exhausted context windows
+                  
+                  :</strong>
+                  0
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Prompt tokens
+                  
+                  :</strong>
+                  2675561
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Completion tokens
+                  
+                  :</strong>
+                  2623429
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Test timeouts
+                  
+                  :</strong>
+                  3
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Total tests
+                  
+                  :</strong>
+                  225
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Command
+                  
+                  :</strong>
+                  <code>aider --model openai/gpt-5</code>
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Date
+                  
+                  :</strong>
+                  2025-08-23
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Versions
+                  
+                  :</strong>
+                  0.86.2.dev
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Seconds per case
+                  
+                  :</strong>
+                  194.0
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Total cost
+                  
+                  :</strong>
+                  29.0829
+                </li>
+              
+            
+          </ul>
+        </td>
+      </tr>
+<tr id="main-row-1">
+        <td style="padding: 8px; text-align: center; vertical-align: middle;">
+          <button class="toggle-details" data-target="details-1" style="background: none; border: none; cursor: pointer; font-size: 16px; padding: 0; vertical-align: middle;">▶</button>
+          <input type="checkbox" class="row-selector" data-row-index="1" style="display: none; cursor: pointer; vertical-align: middle;" />
+        </td>
+        <td style="padding: 8px;"><span>gpt-5 (medium)</span></td>
+        <td class="bar-cell">
+          <div class="bar-viz" style="width: 86.7%; background-color: rgba(40, 167, 69, 0.3); border-right: 1px solid rgba(40, 167, 69, 0.5);"></div>
+          <span>86.7%</span>
+        </td>
+        <td class="bar-cell cost-bar-cell">
+          
+          <div class="bar-viz cost-bar" data-cost="17.693" data-max-cost="186.4958" style="width: 0%; background-color: rgba(13, 110, 253, 0.3); border-right: 1px solid rgba(13, 110, 253, 0.5);"></div>
+          
+          
+          <span>$17.69</span>
+        </td>
+        <td style="padding: 8px;" class="col-command"><span><code>aider --model openai/gpt-5</code></span></td>
+        <td style="padding: 8px; text-align: center;" class="col-conform"><span>88.4%</span></td>
+        <td style="padding: 8px;" class="col-edit-format"><span>diff</span></td>
+      </tr>
+<tr class="details-row" id="details-1" style="display: none; background-color: #f9f9f9;">
+        <td colspan="7" style="padding: 15px; border-bottom: 1px solid #ddd;">
+          <ul style="margin: 0; padding-left: 20px; list-style: none; border-bottom: 1px solid #ddd;">
+            
+              
+                <li><strong>
+                  
+                    Dirname
+                  
+                  :</strong>
+                  2025-08-25-13-23-27--gpt-5-medium
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Test cases
+                  
+                  :</strong>
+                  225
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Model
+                  
+                  :</strong>
+                  gpt-5 (medium)
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Edit format
+                  
+                  :</strong>
+                  diff
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Commit hash
+                  
+                  :</strong>
+                  32faf82
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Reasoning effort
+                  
+                  :</strong>
+                  medium
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Pass rate 1
+                  
+                  :</strong>
+                  49.8
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Pass rate 2
+                  
+                  :</strong>
+                  86.7
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Pass num 1
+                  
+                  :</strong>
+                  112
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Pass num 2
+                  
+                  :</strong>
+                  195
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Percent cases well formed
+                  
+                  :</strong>
+                  88.4
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Error outputs
+                  
+                  :</strong>
+                  40
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Num malformed responses
+                  
+                  :</strong>
+                  40
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Num with malformed responses
+                  
+                  :</strong>
+                  26
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    User asks
+                  
+                  :</strong>
+                  102
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Lazy comments
+                  
+                  :</strong>
+                  0
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Syntax errors
+                  
+                  :</strong>
+                  0
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Indentation errors
+                  
+                  :</strong>
+                  0
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Exhausted context windows
+                  
+                  :</strong>
+                  0
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Prompt tokens
+                  
+                  :</strong>
+                  2827261
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Completion tokens
+                  
+                  :</strong>
+                  1468799
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Test timeouts
+                  
+                  :</strong>
+                  0
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Total tests
+                  
+                  :</strong>
+                  225
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Command
+                  
+                  :</strong>
+                  <code>aider --model openai/gpt-5</code>
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Date
+                  
+                  :</strong>
+                  2025-08-25
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Versions
+                  
+                  :</strong>
+                  0.86.2.dev
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Seconds per case
+                  
+                  :</strong>
+                  118.7
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Total cost
+                  
+                  :</strong>
+                  17.693
+                </li>
+              
+            
+          </ul>
+        </td>
+      </tr>
+<tr id="main-row-2">
+        <td style="padding: 8px; text-align: center; vertical-align: middle;">
+          <button class="toggle-details" data-target="details-2" style="background: none; border: none; cursor: pointer; font-size: 16px; padding: 0; vertical-align: middle;">▶</button>
+          <input type="checkbox" class="row-selector" data-row-index="2" style="display: none; cursor: pointer; vertical-align: middle;" />
+        </td>
+        <td style="padding: 8px;"><span>o3-pro (high)</span></td>
+        <td class="bar-cell">
+          <div class="bar-viz" style="width: 84.9%; background-color: rgba(40, 167, 69, 0.3); border-right: 1px solid rgba(40, 167, 69, 0.5);"></div>
+          <span>84.9%</span>
+        </td>
+        <td class="bar-cell cost-bar-cell">
+          
+          <div class="bar-viz cost-bar" data-cost="146.3249" data-max-cost="186.4958" style="width: 0%; background-color: rgba(13, 110, 253, 0.3); border-right: 1px solid rgba(13, 110, 253, 0.5);"></div>
+          
+          
+          <span>$146.32</span>
+        </td>
+        <td style="padding: 8px;" class="col-command"><span><code>aider --model o3-pro</code></span></td>
+        <td style="padding: 8px; text-align: center;" class="col-conform"><span>97.8%</span></td>
+        <td style="padding: 8px;" class="col-edit-format"><span>diff</span></td>
+      </tr>
+<tr class="details-row" id="details-2" style="display: none; background-color: #f9f9f9;">
+        <td colspan="7" style="padding: 15px; border-bottom: 1px solid #ddd;">
+          <ul style="margin: 0; padding-left: 20px; list-style: none; border-bottom: 1px solid #ddd;">
+            
+              
+                <li><strong>
+                  
+                    Dirname
+                  
+                  :</strong>
+                  2025-06-28-00-38-18--o3-pro-high
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Test cases
+                  
+                  :</strong>
+                  225
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Model
+                  
+                  :</strong>
+                  o3-pro (high)
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Edit format
+                  
+                  :</strong>
+                  diff
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Commit hash
+                  
+                  :</strong>
+                  5318380
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Reasoning effort
+                  
+                  :</strong>
+                  high
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Pass rate 1
+                  
+                  :</strong>
+                  43.6
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Pass rate 2
+                  
+                  :</strong>
+                  84.9
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Pass num 1
+                  
+                  :</strong>
+                  98
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Pass num 2
+                  
+                  :</strong>
+                  191
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Percent cases well formed
+                  
+                  :</strong>
+                  97.8
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Error outputs
+                  
+                  :</strong>
+                  20
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Num malformed responses
+                  
+                  :</strong>
+                  8
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Num with malformed responses
+                  
+                  :</strong>
+                  5
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    User asks
+                  
+                  :</strong>
+                  100
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Lazy comments
+                  
+                  :</strong>
+                  0
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Syntax errors
+                  
+                  :</strong>
+                  0
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Indentation errors
+                  
+                  :</strong>
+                  0
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Exhausted context windows
+                  
+                  :</strong>
+                  0
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Prompt tokens
+                  
+                  :</strong>
+                  2372636
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Completion tokens
+                  
+                  :</strong>
+                  1235902
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Test timeouts
+                  
+                  :</strong>
+                  1
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Total tests
+                  
+                  :</strong>
+                  225
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Command
+                  
+                  :</strong>
+                  <code>aider --model o3-pro</code>
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Date
+                  
+                  :</strong>
+                  2025-06-28
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Versions
+                  
+                  :</strong>
+                  0.85.1.dev
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Seconds per case
+                  
+                  :</strong>
+                  449.0
+                </li>
+              
+            
+              
+                <li><strong>
+                  
+                    Total cost
+                  
+                  :</strong>
+                  146.3249
+                </li>
+              
+            
+          </ul>
+        </td>
+      </tr>
+</tbody>
+</table>
+</body></html>

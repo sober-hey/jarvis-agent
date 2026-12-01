@@ -14,7 +14,10 @@ WorkingDirectory=/opt/jarvis
 StateDirectory=jarvis
 StateDirectoryMode=0700
 UMask=0077
-ExecStart=/opt/jarvis/.venv/bin/python -B /opt/jarvis/packaging/supervisor.py run --data-root /var/lib/jarvis --config /etc/jarvis/config.json --key-file /etc/jarvis/provider.key --port 8765
+# ENG-010: 8767 is the Web panel port (web_server.DEFAULT_WEB_PORT); 8765 is the
+# voice gateway's own port (a separate unit/process, not started by this one).
+# Putting Web on 8765 here collided with the gateway whenever both ran.
+ExecStart=/opt/jarvis/.venv/bin/python -B /opt/jarvis/packaging/supervisor.py run --data-root /var/lib/jarvis --config /etc/jarvis/config.json --key-file /etc/jarvis/provider.key --port 8767
 ExecStop=/bin/kill -TERM $MAINPID
 Restart=on-failure
 RestartSec=10

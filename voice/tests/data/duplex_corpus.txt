@@ -1,0 +1,100 @@
+zh|今天下午三点提醒我开会
+zh|明天早上七点叫我起床
+zh|帮我查一下上海的天气
+zh|把客厅的灯关掉
+zh|音量调小一点
+zh|现在几点了
+zh|我昨天让你记的那件事办得怎么样了
+zh|把这段话记下来
+zh|给妈妈发一条消息说我晚点回去
+zh|打开备忘录
+zh|播放我常听的那张专辑
+zh|下一首
+zh|暂停一下
+zh|这个周末有什么安排
+zh|帮我找一下上次那份合同
+zh|把文件发给我
+zh|总结一下今天的对话
+zh|我有点累
+zh|你觉得这个方案怎么样
+zh|先别做了
+zh|继续说
+zh|等一下，我改主意了
+zh|不是这个意思
+zh|我说的是上周那件事
+zh|重新说一遍
+zh|你刚才说什么
+zh|声音大一点
+zh|语速慢一点
+zh|换成中文
+zh|用英文说
+zh|帮我翻译这句话
+zh|这个词怎么读
+zh|我想听点轻松的
+zh|今天心情不太好
+zh|讲个笑话
+zh|陪我聊会天
+zh|我回来了
+zh|早上好
+zh|晚安
+zh|辛苦了
+zh|谢谢
+zh|不用了
+zh|好的，就这样
+zh|收到
+zh|没问题
+zh|再说一遍
+zh|我不同意
+zh|这个价格太贵了
+zh|有没有便宜一点的
+zh|帮我订两张电影票
+zh|周五晚上七点
+zh|几个人
+zh|两位
+zh|我叫李明
+zh|手机号是一三八零零一二三四五六
+zh|订单号是 A 七三二九
+zh|我的航班是 CA 一八五三
+zh|住在朝阳区建国路八十八号
+zh|明天最高气温三十二度
+zh|这个月花了四千五百块
+zh|会议改到下周三上午十点半
+en|What's the weather like in Shanghai tomorrow
+en|Set a reminder for three o'clock this afternoon
+en|Turn off the lights in the living room
+en|Play some jazz music
+en|Pause for a second
+en|What time is it now
+en|Summarize our conversation from today
+en|Send a message to my mother that I'll be late
+en|Open the notes app
+en|Remind me to call the dentist on Friday
+en|How much did I spend this month
+en|Book a table for two at seven
+en|Read that sentence again
+en|Speak a little slower please
+en|Switch to Chinese
+en|Translate this into English
+en|What does this word mean
+en|I don't agree with that
+en|Let's try a different approach
+en|That's too expensive
+en|Do you have anything cheaper
+en|My flight is CA one eight five three
+en|The order number is A seven three two nine
+en|My phone number is one three eight zero zero one two three four five six
+en|I live at eighty eight Jianguo Road
+en|The meeting moved to next Wednesday at ten thirty
+en|Please write this down
+en|Cancel that
+en|Continue
+en|Good morning
+zh|把 MOSS Live 的延迟数据发我
+zh|打开 duplex provider 的开关
+zh|这个 API 的并发是多少
+zh|帮我看一下 gateway status 里的字段
+zh|把 voice config 里的音量改成零点八
+zh|用 Python 写一个测试脚本
+zh|跑一下全部测试
+zh|看看有没有报错
+zh|把日志最后二十行发我

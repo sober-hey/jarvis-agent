@@ -6,6 +6,11 @@ The ledger is not an OS sandbox or a frozen K0 production protocol.
 
 from __future__ import annotations
 
+try:
+    from site_paths import site_path as _site_path
+except ImportError:
+    from packaging.site_paths import site_path as _site_path
+
 import argparse
 import fcntl
 import hashlib
@@ -15,7 +20,7 @@ import re
 import stat
 import sys
 import uuid
-from collections.abc import Generator, Sequence
+from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, cast
@@ -26,7 +31,29 @@ import product_home as home
 MAX_INPUT = 1_048_576
 # Plans/results are repeated in the ledger/report; bound evidence separately.
 MAX_EVIDENCE = 16 * MAX_INPUT
-STATES = frozenset({"planned", "awaiting_approval", "completed", "unknown", "failed"})
+# "awaiting_approval" is the report-PUBLISH approval; "awaiting_execution_approval"
+# is a tool step stopped at the tool_policy gate. They are never conflated (C4).
+STATES = frozenset(
+    {
+        "planned",
+        "awaiting_execution_approval",
+        "awaiting_approval",
+        "completed",
+        "unknown",
+        "failed",
+    }
+)
+
+# A paused task tells Sir by mail (the only always-open channel) and waits for one
+# line back: 放行 / 重做 / 取消 <approval_id>. Queued draft only: mail_bridge sends it.
+SIR_EMAIL_ENV = "JARVIS_SIR_EMAIL"
+SIR_CONFIRM_ENV = "JARVIS_SIR_CONFIRM_MAIL"  # 缺省开；显式 off/0/false 才关
+PRODUCT_DATA_ENV = "JARVIS_DATA_ROOT"
+PRODUCT_DATA_DEFAULT = _site_path("/var/lib/jarvis/loop-data")
+_FALSY = frozenset({"off", "0", "false", "no", "disable", "disabled"})
+# The same three verbs the mail bridge accepts; kept local so task_api never
+# imports the bridge that imports it (test_sir_confirm asserts they stay equal).
+CONFIRM_VERBS = ("放行", "重做", "取消")
 
 
 def self_evaluate() -> dict[str, object]:
@@ -39,13 +66,14 @@ def self_evaluate() -> dict[str, object]:
         "current_version": "bounded structured or model-planned tool execution with at-most-one attempt receipts",
         "known_limitations": [
             "The task ledger is a single-user POSIX adapter, not the frozen K0 production kernel or an OS sandbox.",
-            "Submitting a tool plan executes its effects before report publication; --publish only approves publishing the report.",
+            "Every tool step passes the tool_policy execution gate; a step that needs approval pauses the task at awaiting_execution_approval and later steps do not run. --publish only approves publishing the report and never authorizes execution.",
+            "A pause queues one mail draft naming the approval id (outbox/*.eml for mail_bridge to send; JARVIS_SIR_CONFIRM_MAIL=off or no JARVIS_SIR_EMAIL silences it). Queued is not delivered, and Sir's one-line 放行/重做/取消 reply only counts through k1_approval_bridge with a single-use mail credential.",
             "Unknown model or tool attempts require reconciliation and are not automatically retried; cancellation prevents new admissions but cannot undo an in-flight effect.",
             "Each tool result is capped at 65536 bytes; natural-language planning must fit the shared inner context limit.",
         ],
         "improvement_directions": [
             "Add an explicit reconciliation workflow that reads durable receipts without resending unknown effects.",
-            "Separate task execution authorization from report publication in a future approved kernel contract.",
+            "Approve the paused step from the mail reply and resume the task without a manual re-submit.",
             "Expose cancellation and context/result-size constraints before task submission.",
         ],
         "last_evaluated_at": datetime.now(UTC).isoformat(),
@@ -73,7 +101,9 @@ def private(info: os.stat_result, *, directory: bool) -> None:
 
 @contextmanager
 def root_handle(root: Path) -> Generator[int, None, None]:
-    home.validate_root(root, legacy=Path("/nonexistent-task-legacy"))
+    # 2026-11-16 自查：必须用**规范化后**的路径做逐分量 open。
+    # 否则 /var/... 这种未规范化路径在 O_NOFOLLOW 下会被当成"软链分量"（ENOTDIR: 'var'）。
+    root = home.validate_root(root, legacy=Path("/nonexistent-task-legacy"))
     # Open every component without following links; subsequent writes use this pinned FD.
     fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
     try:
@@ -200,7 +230,12 @@ def observe(fd: int, value: dict[str, Any]) -> dict[str, Any]:
     pending = [*value["operations"], *value.get("steps", [])]
     if value.get("model_operation"):
         pending.append(value["model_operation"])
-    if any(op["attempt"] is not None and op["receipt"] is None for op in pending):
+    # A step paused at the execution gate kept its admission attempt but never
+    # ran; that is "waiting", not an in-flight effect with an unknown outcome.
+    if any(
+        op["attempt"] is not None and op["receipt"] is None and not op.get("paused")
+        for op in pending
+    ):
         value["status"] = "unknown"
         value["in_flight"] = True
         value["reconciliation_required"] = True
@@ -529,7 +564,309 @@ def plan_with_model(
     return True
 
 
+def redo_paused_step(data_dir: Path, task_id: str, approval_id: str) -> dict[str, Any]:
+    """Forget one paused execution approval so the next pass asks again.
+
+    Only a task whose durable pause still names ``approval_id`` and whose step has
+    no receipt may be reset. The caller voids the approval first, so clearing the
+    kept attempt cannot hide an effect that may already be in flight; anything
+    unexpected raises instead of guessing.
+    """
+    valid_id(task_id)
+    with root_handle(data_dir) as root, ledger_handle(root, create=False) as fd:
+        value = load(fd, task_id)
+        pending = cast(dict[str, Any], value.get("pending_execution_approval") or {})
+        if (
+            value["status"] != "awaiting_execution_approval"
+            or pending.get("approval_id") != approval_id
+        ):
+            raise ValueError("task_not_paused_on_that_approval")
+        target = None
+        for candidate in value["steps"]:
+            item = cast(dict[str, Any], candidate)
+            if (item.get("execution_approval") or {}).get("approval_id") == approval_id:
+                if item.get("receipt") is not None:
+                    raise ValueError("step_already_recorded")
+                target = item
+                break
+        if target is None:
+            raise ValueError("task_not_paused_on_that_approval")
+        target.pop("execution_approval", None)
+        target.pop("paused", None)
+        target["attempt"] = None
+        target["result"] = None
+        value.pop("pending_execution_approval", None)
+        value.pop("execution_outcome_pending", None)
+        value["in_flight"] = False
+        save(fd, value)
+        return value
+
+
+def _approval_view(router: Any, approval_id: str) -> dict[str, Any] | None:
+    lookup = getattr(router, "approval_outcome", None)
+    if not callable(lookup):
+        return None
+    view = lookup(approval_id)
+    return cast(dict[str, Any], view) if isinstance(view, dict) else None
+
+
+def _checked_result(raw_result: Any, secret: str) -> dict[str, Any]:
+    if not isinstance(raw_result, dict):
+        raise ValueError("invalid result")
+    result = cast(dict[str, Any], raw_result)
+    if result.get("status") not in {"completed", "failed", "denied", "unknown"}:
+        raise ValueError("invalid result")
+    body = encoded(result)
+    if len(body) > 65536 or contains_secret(result, secret):
+        raise ValueError("unsafe or oversized tool result")
+    return result
+
+
+def sir_confirmation_mail(approval: Mapping[str, Any], *, task_id: str) -> str:
+    """Body of the mail that asks Sir to answer one line. No secrets: the proof is
+    minted by mail_bridge at ingress, never by this task."""
+    approval_id = str(approval.get("approval_id") or "")
+    reasons = cast(list[str], approval.get("reasons") or [])
+    lines = [
+        "Sir，",
+        "",
+        "JARVIS 的后台任务停在执行确认门上，后面的步骤没有跑，等 Sir 一句话。",
+        "",
+        f"编号: {approval_id}",
+        f"任务: {task_id}",
+        f"动作: {approval.get('tool')}",
+        f"目标: {approval.get('target')}",
+        f"风险: {approval.get('risk')}",
+        f"申请时间: {approval.get('created_at')}",
+        f"作废时间: {approval.get('expires_at')}（过期自动作废，不执行）",
+        "原因: " + "，".join(reasons),
+        "",
+        "回信只写下面一行（三选一；不要引用原文、不要多写）:",
+        f"  {CONFIRM_VERBS[0]} {approval_id}",
+        f"  {CONFIRM_VERBS[1]} {approval_id}",
+        f"  {CONFIRM_VERBS[2]} {approval_id}",
+        "",
+        "放行 = 这一次按原参数执行一次，只执行一次、不会重跑。",
+        "重做 = 作废这次申请，任务下次跑到这一步重新申请（新编号）。",
+        "取消 = 拒绝并取消整个任务，后面的步骤都不跑。",
+        "",
+        "这封只是通知（写进 outbox 到真正送达之间有延迟）；只有 Sir 注册邮箱",
+        "发回、且凭证未被用过的那一行才算数，别的都不算。",
+    ]
+    return "\n".join(lines)
+
+
+def write_outbox_draft(
+    outbox: Path, *, message_id: str, to_addr: str, subject: str, text: str, file_stem: str,
+    kind: str = "sir_confirm",
+) -> Path:
+    """One draft in mail_bridge's outbox protocol (``*.eml`` + Message-ID, 0600).
+
+    Mail_bridge owns sending and deduplicates by Message-ID; this module only
+    queues. Written twice for the same number, the second write replaces the first.
+    ``kind`` marks who is asking for the pause: 执行审批 (``sir_confirm``) 还是
+    后台任务停下 (``sir_waiting``)。
+    """
+    from email.message import EmailMessage
+    from email.utils import formatdate
+
+    outbox.mkdir(parents=True, exist_ok=True, mode=0o700)
+    message = EmailMessage()
+    message["Message-ID"] = message_id
+    message["Date"] = formatdate(localtime=True)
+    message["From"] = "jarvis@localhost"
+    message["To"] = to_addr
+    message["Subject"] = subject
+    message["X-JARVIS-Channel"] = "email"
+    message["X-JARVIS-Urgency"] = "high"
+    message["X-JARVIS-Kind"] = kind
+    message.set_content(text)
+    path = outbox / f"{file_stem}.eml"
+    temporary = path.with_suffix(".eml.tmp")
+    try:
+        temporary.write_bytes(message.as_bytes())
+        os.chmod(temporary, 0o600)
+        os.replace(temporary, path)
+    finally:
+        if temporary.exists():
+            temporary.unlink()
+    return path
+
+
+#: 旧名保留：同仓已有调用与测试按私有名查找，改名只影响新代码。
+_write_outbox_draft = write_outbox_draft
+
+
+def queue_sir_confirmation_mail(
+    approval: Mapping[str, Any], *, task_id: str, environ: Mapping[str, str] | None = None
+) -> Path | None:
+    """Queue one outbox draft telling Sir what stopped and how to answer.
+
+    Writing the draft is not delivery, and the draft carries no authority: only a
+    reply from Sir's registered address with a single-use mail_bridge credential
+    changes anything. Best-effort — a pause must never fail because mail is off.
+    """
+    env = os.environ if environ is None else environ
+    sir = (env.get(SIR_EMAIL_ENV) or "").strip()
+    if not sir or (env.get(SIR_CONFIRM_ENV) or "").strip().lower() in _FALSY:
+        return None  # No address configured (or mail switched off): nothing to claim.
+    approval_id = str(approval.get("approval_id") or "")
+    if not approval_id:
+        return None
+    data_root = Path(env.get(PRODUCT_DATA_ENV) or PRODUCT_DATA_DEFAULT)
+    return _write_outbox_draft(
+        data_root / "outbox",
+        message_id=f"<sir-confirm-{approval_id}@jarvis.local>",
+        to_addr=sir,
+        subject=f"[JARVIS] {approval_id} 停下等 Sir 确认",
+        text=sir_confirmation_mail(approval, task_id=task_id),
+        file_stem="sir-confirm-" + approval_id,
+    )
+
+
+def _pause_for_execution_approval(
+    fd: int, value: dict[str, Any], item: dict[str, Any], approval: dict[str, Any]
+) -> None:
+    """The router guarantees nothing ran: keep the attempt, mark the pause durably.
+
+    The attempt is kept (not cleared): if the approval was already claimed by a
+    concurrent CLI approve, clearing it would erase the only evidence that the
+    effect may be in flight and let ``observe`` report a clean pending task.
+    """
+    item["paused"] = {"reason": "execution_approval", "approval_id": approval["approval_id"]}
+    item["execution_approval"] = {
+        "approval_id": approval["approval_id"],
+        "grant_key": approval.get("grant_key"),
+    }
+    value.update(
+        status="awaiting_execution_approval",
+        in_flight=False,
+        pending_execution_approval={
+            "step": item["index"],
+            "tool": item["tool"],
+            "approval_id": approval["approval_id"],
+        },
+    )
+    save(fd, value)
+    # Tell Sir this stopped. Queued, never delivered here, and never authoritative:
+    # a failed write leaves the pause exactly as durable as it was.
+    try:
+        queue_sir_confirmation_mail(approval, task_id=value["task_id"])
+    except Exception:  # noqa: BLE001 - mail is a notice, not a gate
+        pass
+
+
+_UNKNOWN_STEP_RESULT = {
+    "ok": False,
+    "status": "unknown",
+    "error": "tool_outcome_unknown",
+}
+
+
+def _resume_approved_step(
+    fd: int, value: dict[str, Any], item: dict[str, Any], router: Any, secret: str
+) -> bool | None:
+    """Adopt an approval's outcome without re-executing. None = keep waiting.
+
+    ``executing`` means the approval admitted the call but no durable outcome
+    exists yet: that is *unknown*, never silently "done". It must not be
+    fabricated into a completed attempt, and it must not be retried either.
+    """
+    approval_id = item["execution_approval"]["approval_id"]
+    view = _approval_view(router, approval_id)
+    state = view.get("state") if view else None
+    if state == "pending":
+        value.update(
+            status="awaiting_execution_approval",
+            pending_execution_approval={
+                "step": item["index"],
+                "tool": item["tool"],
+                "approval_id": approval_id,
+            },
+        )
+        return None
+    if state in {"rejected", "expired"} or view is None:
+        error = "execution_approval_" + (str(state) if state else "missing")
+        item["result"] = {
+            "ok": False,
+            "status": "denied",
+            "error": error,
+            "result": {"rejected_by": "policy"},
+        }
+        item["receipt"] = {"status": "denied", "result_sha256": digest(encoded(item["result"]))}
+        item.pop("paused", None)
+        value.pop("pending_execution_approval", None)
+        value.update(status="failed", in_flight=False, error=error)
+        save(fd, value)
+        return False
+    outcome = view.get("outcome") if view else None
+    if state == "executing":
+        # Admitted by the approval (possibly by a concurrent CLI approve) with
+        # no durable outcome yet: the effect may still be running. Never route
+        # it again and never claim a result; keep waiting and say so. A later
+        # resubmit adopts the outcome once the approval writes it.
+        value.update(
+            status="awaiting_execution_approval",
+            execution_outcome_pending=True,
+            pending_execution_approval={
+                "step": item["index"],
+                "tool": item["tool"],
+                "approval_id": approval_id,
+                "state": "executing",
+            },
+        )
+        return None
+    if state != "executed" or not isinstance(outcome, dict):
+        # Anything else is genuinely indeterminate: the effect may have
+        # happened and no evidence exists. Never re-route, never claim success.
+        item["result"] = dict(_UNKNOWN_STEP_RESULT)
+        item.pop("paused", None)
+        value.pop("pending_execution_approval", None)
+        unknown_outcome(fd, value, "tool_outcome_unknown")
+        return False
+    # The approval admitted the effect and its outcome is durable: adopt it.
+    if item.get("attempt") is None:
+        item["attempt"] = {"attempt_id": item["operation_key"] + ":1", "status": "started"}
+    item.pop("paused", None)
+    value.pop("pending_execution_approval", None)
+    value.pop("execution_outcome_pending", None)
+    try:
+        result = _checked_result(
+            {k: v for k, v in cast(dict[str, Any], outcome).items() if k != "approval_id"},
+            secret,
+        )
+    except Exception:
+        item["result"] = dict(_UNKNOWN_STEP_RESULT)
+        unknown_outcome(fd, value, "tool_outcome_unknown")
+        return False
+    return _record_step(fd, value, item, result)
+
+
+def _record_step(
+    fd: int, value: dict[str, Any], item: dict[str, Any], result: dict[str, Any]
+) -> bool:
+    item["result"] = result
+    if result["status"] == "unknown":
+        unknown_outcome(fd, value, "tool_outcome_unknown")
+        return False
+    item["receipt"] = {"status": result["status"], "result_sha256": digest(encoded(result))}
+    value["in_flight"] = False
+    if result["status"] != "completed" or result.get("ok") is not True:
+        value.update(status="failed", error="tool_execution_failed")
+        save(fd, value)
+        return False
+    save(fd, value)  # Every result is durable before the next admission.
+    return True
+
+
 def execute_plan(fd: int, value: dict[str, Any], router: Any, secret: str = "") -> bool:
+    """Run steps in order through the router's tool_policy gate.
+
+    A step answered ``awaiting_approval`` pauses the task (later steps never run);
+    a re-submit adopts the approved step's stored outcome instead of re-routing it.
+    """
+    import tool_policy
+
     plan = value["plan"]["steps"]
     if not value.get("steps"):
         value["steps"] = [
@@ -545,8 +882,58 @@ def execute_plan(fd: int, value: dict[str, Any], router: Any, secret: str = "") 
             for index, step in enumerate(plan)
         ]
         save(fd, value)
+    with tool_policy.conversation(value["task_id"]):
+        try:
+            if not _execute_steps(fd, value, router, secret):
+                return False
+        finally:
+            # Conversation-scoped grants and taint die with the task, including
+            # when it fails, is cancelled or raises (see tool_policy.end_conversation).
+            _end_conversation(router, value["task_id"])
+    value.pop("pending_execution_approval", None)
+    return True
+
+
+def _end_conversation(router: Any, conversation_id: str) -> None:
+    """Best-effort cleanup of a finished task's conversation-scoped authority."""
+    policy = getattr(router, "policy", None)
+    end = getattr(policy, "end_conversation", None)
+    if not callable(end):
+        return
+    try:
+        end(conversation_id)
+    except Exception:
+        pass
+
+
+def _execute_steps(
+    fd: int,
+    value: dict[str, Any],
+    router: Any,
+    secret: str,
+) -> bool:
+    """One pass over the plan's steps; ``True`` only when every step completed."""
     for candidate in value["steps"]:
         item = cast(dict[str, Any], candidate)
+        if item.get("execution_approval") and not (
+            item["receipt"] and item["receipt"].get("status") == "completed"
+        ):
+            # Paused at the execution gate: its admission attempt is kept but
+            # the effect has not run, so this must be checked before the
+            # "attempt without receipt" reconciliation branch below.
+            if cancelled(fd, value["task_id"]):
+                value.update(
+                    cancel_requested=True, status="failed", error="cancelled_before_admission"
+                )
+                save(fd, value)
+                return False
+            resumed = _resume_approved_step(fd, value, item, router, secret)
+            if resumed is None:
+                save(fd, value)
+                return False
+            if not resumed:
+                return False
+            continue
         if item["attempt"] is not None:
             if not item["receipt"] or item["receipt"].get("status") != "completed":
                 unknown_outcome(fd, value, "tool_reconciliation_required")
@@ -556,39 +943,41 @@ def execute_plan(fd: int, value: dict[str, Any], router: Any, secret: str = "") 
             return False
         try:
             raw_result = router.route(item["tool"], item["args"])
-            if not isinstance(raw_result, dict):
-                raise ValueError("invalid result")
-            result = cast(dict[str, Any], raw_result)
-            if result.get("status") not in {
-                "completed",
-                "failed",
-                "denied",
-                "unknown",
-            }:
-                raise ValueError("invalid result")
-            body = encoded(result)
-            if len(body) > 65536 or contains_secret(result, secret):
-                raise ValueError("unsafe or oversized tool result")
+            if (
+                isinstance(raw_result, dict)
+                and cast(dict[str, Any], raw_result).get("status") == "awaiting_approval"
+                and isinstance(cast(dict[str, Any], raw_result).get("approval"), dict)
+            ):
+                approval = cast(dict[str, Any], raw_result["approval"])
+                if not isinstance(approval.get("approval_id"), str):
+                    raise ValueError("invalid approval")
+                item["result"] = {
+                    "ok": False,
+                    "status": "awaiting_approval",
+                    "approval": approval,
+                }
+                if len(encoded(item["result"])) > 65536 or contains_secret(
+                    item["result"], secret
+                ):
+                    raise ValueError("unsafe approval summary")
+                _pause_for_execution_approval(fd, value, item, approval)
+                return False
+            result = _checked_result(raw_result, secret)
         except Exception:
             item["result"] = {
                 "ok": False,
                 "status": "unknown",
                 "error": "tool_outcome_unknown",
-                "audit": {"category": "tool_call", "tool_name": item["tool"], "status": "unknown"},
+                "audit": {
+                    "category": "tool_call",
+                    "tool_name": item["tool"],
+                    "status": "unknown",
+                },
             }
             unknown_outcome(fd, value, "tool_outcome_unknown")
             return False
-        item["result"] = result
-        if result["status"] == "unknown":
-            unknown_outcome(fd, value, "tool_outcome_unknown")
+        if not _record_step(fd, value, item, result):
             return False
-        item["receipt"] = {"status": result["status"], "result_sha256": digest(encoded(result))}
-        value["in_flight"] = False
-        if result["status"] != "completed" or result.get("ok") is not True:
-            value.update(status="failed", error="tool_execution_failed")
-            save(fd, value)
-            return False
-        save(fd, value)  # Every result is durable before the next admission.
     return True
 
 
@@ -666,6 +1055,15 @@ def submit(
         raise ValueError("invalid instruction")
     if type(max_steps) is not int or not 1 <= max_steps <= 64:
         raise ValueError("invalid max steps")
+    if allowed_roots:
+        # An allowed root that is (or contains) the task's own data root would
+        # put the approval gate's state inside a writable root: every call
+        # would then be denied with no usable diagnostic. Refuse the argument.
+        data = data_dir.resolve()
+        for candidate in allowed_roots:
+            root = Path(candidate).expanduser().resolve()
+            if root == data or root in data.parents:
+                raise ValueError("allowed_root_contains_data_root")
     snapshot_config = config.read_config(config_path)
     if fixture:
         key = config.read_key(key_file=key_file, key_fd=key_fd)
@@ -742,6 +1140,8 @@ def submit(
                         "provider": provider,
                         "allowed_operations": ["candidate.generate", "file.publish.no_clobber"],
                         "publish_requires_explicit_flag": True,
+                        # C4: publishing approval never authorizes execution.
+                        "execution_requires_tool_policy": not fixture,
                         **(
                             {
                                 "steps": plan,
@@ -764,7 +1164,8 @@ def submit(
                 if value["status"] in {"failed", "unknown"} or value["cancel_requested"]:
                     return value
             with directory(root, "tmp") as tmp, directory(tmp, task_id) as work:
-                if value["status"] == "planned":
+                # A paused step resumes here once approved; publishing never resumes it.
+                if value["status"] in {"planned", "awaiting_execution_approval"}:
                     # Resume only effects with durable receipts, never attempts
                     # without a receipt (observe() already blocked those).
                     if not value["operations"]:
@@ -846,7 +1247,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     command.add_argument(
         "--publish",
         action="store_true",
-        help="Publish the report; submitting a plan already authorizes its tool effects",
+        help="Approve publishing the report only; tool steps still need execution approval",
     )
     command.add_argument(
         "--fixture",

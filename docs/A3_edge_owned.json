@@ -1,0 +1,36 @@
+{
+  "owner": "edge_services_and_portability",
+  "base": "671554db",
+  "owned_files": [
+    "scripts/senses_hub/track_receiver.py",
+    "packaging/watch_gateway.py",
+    "deploy/systemd/jarvis-watch-gateway.service",
+    "packaging/edge_availability.py",
+    "packaging/test_watch_gateway.py",
+    "packaging/test_edge_availability.py",
+    "components/agent_engine/upstream/hermes_cli/doctor_live.py",
+    "components/agent_engine/upstream/tests/hermes_cli/test_doctor_live.py",
+    "docs/A3_PORT_INVENTORY.md",
+    "docs/A3_EDGE_RESULT.md"
+  ],
+  "read_only_inventory": [
+    "deploy/nginx/watch-gateway-8443.conf.inc",
+    "deploy/nginx/watch-gateway-8899.conf.inc",
+    "deploy/systemd/jarvis-watch-gateway.service",
+    "deploy/systemd/*.service"
+  ],
+  "prohibited_scope": [
+    "site_paths.py",
+    "path registry and bulk path rewrites",
+    "production restart/model reload/email",
+    "credential values"
+  ],
+  "listener_defaults": {
+    "track_receiver": "127.0.0.1:8776",
+    "watch_gateway": "127.0.0.1:8768"
+  },
+  "availability": {
+    "mihomo_macos": "unavailable",
+    "headless_browser_macos": "unavailable"
+  }
+}

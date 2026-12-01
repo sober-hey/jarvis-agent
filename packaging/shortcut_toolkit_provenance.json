@@ -1,0 +1,181 @@
+{
+  "client_version": "5114.0.6.204",
+  "source": "/Users/sober/Library/Shortcuts/ToolKit/Tools-prod.v80-70F36D7E-7F81-4D87-856C-25DDC18521BB.sqlite",
+  "source_sha256": "92ac9b8d1c0359482db837b64a75f120085c588178ffc52cce91da99499ccc3e",
+  "snapshot_sha256": "1a1e1800b4f7323acef7d1f8b2e98ac7aa2900d28815f89f19ed81577e0c0872",
+  "actions": [
+    {
+      "id": "is.workflow.actions.alert",
+      "keys": [
+        "WFAlertActionCancelButtonShown",
+        "WFAlertActionMessage",
+        "WFAlertActionTitle"
+      ]
+    },
+    {
+      "id": "is.workflow.actions.comment",
+      "keys": [
+        "WFCommentActionText"
+      ]
+    },
+    {
+      "id": "is.workflow.actions.date",
+      "keys": [
+        "WFDateActionDate",
+        "WFDateActionMode",
+        "WFEventOccurrenceMode",
+        "WFEventOccurrenceSpecifiedYear"
+      ]
+    },
+    {
+      "id": "is.workflow.actions.delay",
+      "keys": [
+        "WFDelayTime"
+      ]
+    },
+    {
+      "id": "is.workflow.actions.exit",
+      "keys": []
+    },
+    {
+      "id": "is.workflow.actions.format.date",
+      "keys": [
+        "WFDate",
+        "WFDateFormat",
+        "WFDateFormatStyle",
+        "WFISO8601IncludeTime",
+        "WFLocale",
+        "WFRelativeDateFormatStyle",
+        "WFTimeFormatStyle"
+      ]
+    },
+    {
+      "id": "is.workflow.actions.getcurrentlocation",
+      "keys": [
+        "Accuracy"
+      ]
+    },
+    {
+      "id": "is.workflow.actions.getdistance",
+      "keys": [
+        "Accuracy",
+        "WFAvoidHighways",
+        "WFAvoidTolls",
+        "WFDistanceUnit",
+        "WFGetDirectionsActionMode",
+        "WFGetDirectionsCustomLocation",
+        "WFGetDistanceDestination"
+      ]
+    },
+    {
+      "id": "is.workflow.actions.gettext",
+      "keys": [
+        "WFTextActionText"
+      ]
+    },
+    {
+      "id": "is.workflow.actions.getvariable",
+      "keys": [
+        "WFVariable"
+      ]
+    },
+    {
+      "id": "is.workflow.actions.math",
+      "keys": [
+        "WFInput",
+        "WFMathOperand",
+        "WFMathOperation",
+        "WFScientificMathOperand",
+        "WFScientificMathOperation"
+      ]
+    },
+    {
+      "id": "is.workflow.actions.notification",
+      "keys": [
+        "WFInput",
+        "WFNotificationActionBody",
+        "WFNotificationActionSound",
+        "WFNotificationActionTitle"
+      ]
+    },
+    {
+      "id": "is.workflow.actions.number",
+      "keys": [
+        "WFNumberActionNumber"
+      ]
+    },
+    {
+      "id": "is.workflow.actions.openurl",
+      "keys": [
+        "WFInput"
+      ]
+    },
+    {
+      "id": "is.workflow.actions.setbrightness",
+      "keys": [
+        "ShowWhenRun",
+        "WFBrightness"
+      ]
+    },
+    {
+      "id": "is.workflow.actions.setvariable",
+      "keys": [
+        "WFInput",
+        "WFVariableName"
+      ]
+    },
+    {
+      "id": "is.workflow.actions.showresult",
+      "keys": [
+        "Text"
+      ]
+    },
+    {
+      "id": "is.workflow.actions.calculateexpression",
+      "keys": [
+        "Input"
+      ]
+    },
+    {
+      "id": "is.workflow.actions.properties.locations",
+      "keys": [
+        "WFContentItemPropertyName",
+        "WFInput"
+      ]
+    },
+    {
+      "id": "is.workflow.actions.setstoredcontent",
+      "keys": [
+        "WFInput",
+        "WFStoredContentGlobalValue",
+        "WFStoredContentKey"
+      ]
+    },
+    {
+      "id": "is.workflow.actions.getstoredcontent",
+      "keys": [
+        "WFStoredContentGlobalValue",
+        "WFStoredContentKey"
+      ]
+    },
+    {
+      "id": "is.workflow.actions.address",
+      "keys": [
+        "WFAddressLine1",
+        "WFAddressLine2",
+        "WFCity",
+        "WFCountry",
+        "WFPostalCode",
+        "WFState"
+      ]
+    }
+  ],
+  "trigger": {
+    "id": "com.apple.shortcuts.WFTimeOfDayTrigger.at_time_on_recurring_day",
+    "keys": [
+      "WFRecurrence",
+      "WFTimeComponents"
+    ]
+  },
+  "scope": "only local macOS public action and parameter ids; no private user data"
+}

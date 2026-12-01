@@ -353,12 +353,12 @@ class AdapterTests(unittest.TestCase):
                 self.assertEqual(adapter.poll(store), [])
                 self.assertEqual(adapter.last_status.status, "unavailable")
 
-    def test_default_polling_includes_browser_without_reading_sources(self) -> None:
+    def test_default_polling_uses_digest_sources_without_reading_sources(self) -> None:
         api = importlib.import_module("packaging.senses.api")
         selected = api.default_adapters()
         self.assertEqual(
             [a.source for a in selected],
-            ["overland", "health", "activitywatch", "speech", "browser_history"],
+            ["digest:location", "digest:health", "digest:mac", "digest:day"],
         )
 
     def test_api_rejects_cursor_overlap_before_source_io(self) -> None:

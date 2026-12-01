@@ -1,0 +1,12 @@
+[
+  "scripts/backup_server.sh",
+  "scripts/deploy_server.sh",
+  "scripts/im_relay_endpoint.sh",
+  "scripts/install_codebuddy.sh",
+  "scripts/jarvis_dev_loop.sh",
+  "scripts/jarvis_dev_notify.sh",
+  "scripts/jarvis_dev_run.sh",
+  "scripts/jarvis_selfheal.sh",
+  "scripts/jarvis_watchdog.sh",
+  "scripts/notify_sir.sh"
+]

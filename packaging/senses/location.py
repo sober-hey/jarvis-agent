@@ -9,11 +9,12 @@ from pathlib import Path
 from typing import cast
 
 from .base import Adapter, CursorStore, SenseEvent, digest, number, object_dict, parse_time
+from .digest import _points_from_batch
 
 
 def self_evaluate() -> dict[str, object]:
     """Evaluate location parser contracts without reading tracks or geocoding."""
-    from datetime import UTC
+    from datetime import UTC, datetime
 
     return {
         "module": "senses.location",
@@ -61,66 +62,102 @@ class LocationAdapter(Adapter):
             for path in sorted(self.path.glob("*.jsonl")):
                 for line, batch in self.lines(path, store):
                     points = batch.get("locations")
-                    if not isinstance(points, list):
-                        self.last_status.bad_rows += 1
-                        continue
-                    for index, raw in enumerate(cast(list[object], points)):
-                        try:
-                            point = object_dict(raw)
-                            props = object_dict(point.get("properties"))
-                            observed = parse_time(props.get("timestamp"))
-                            coords = object_dict(point.get("geometry")).get("coordinates")
-                            if not isinstance(coords, list):
-                                raise ValueError("missing coordinates")
-                            values = cast(list[object], coords)
-                            if len(values) < 2:
-                                raise ValueError("missing coordinates")
-                            lon, lat = number(values[0]), number(values[1])
-                            if not -180 <= lon <= 180 or not -90 <= lat <= 90:
-                                raise ValueError("invalid coordinates")
-                            region = administrative_name(
-                                props.get("district")
-                            ) or administrative_name(props.get("city"))
-                            if region is None and self.resolver is not None:
-                                region = administrative_name(self.resolver(lat, lon))
-                            motion = props.get("motion")
-                            wifi_name = props.get("wifi")
-                            altitude = props.get("altitude")
-                            h_acc = props.get("horizontal_accuracy")
-                            payload_data: dict[str, object] = {
-                                "lon": round(lon, 7),
-                                "lat": round(lat, 7),
-                                "precision": "meter",
-                                "region": region,
-                                "region_status": "resolved" if region else "unknown",
-                            }
-                            if h_acc is not None:
-                                try:
-                                    payload_data["horizontal_accuracy_meters"] = number(h_acc)
-                                except (ValueError, TypeError):
-                                    pass
-                            if isinstance(motion, list) and motion:
-                                payload_data["motion"] = motion
-                            if isinstance(wifi_name, str) and wifi_name.strip():
-                                payload_data["wifi"] = wifi_name.strip()
-                            if altitude is not None:
-                                try:
-                                    payload_data["altitude_meters"] = number(altitude)
-                                except (ValueError, TypeError):
-                                    pass
+                    if isinstance(points, list):
+                        for index, raw in enumerate(cast(list[object], points)):
+                            try:
+                                point = object_dict(raw)
+                                props = object_dict(point.get("properties"))
+                                observed = parse_time(props.get("timestamp"))
+                                coords = object_dict(point.get("geometry")).get("coordinates")
+                                if not isinstance(coords, list):
+                                    raise ValueError("missing coordinates")
+                                values = cast(list[object], coords)
+                                if len(values) < 2:
+                                    raise ValueError("missing coordinates")
+                                lon, lat = number(values[0]), number(values[1])
+                                if not -180 <= lon <= 180 or not -90 <= lat <= 90:
+                                    raise ValueError("invalid coordinates")
+                                region = administrative_name(
+                                    props.get("district")
+                                ) or administrative_name(props.get("city"))
+                                if region is None and self.resolver is not None:
+                                    region = administrative_name(self.resolver(lat, lon))
+                                motion = props.get("motion")
+                                wifi_name = props.get("wifi")
+                                altitude = props.get("altitude")
+                                h_acc = props.get("horizontal_accuracy")
+                                payload_data: dict[str, object] = {
+                                    "lon": round(lon, 7),
+                                    "lat": round(lat, 7),
+                                    "precision": "meter",
+                                    "region": region,
+                                    "region_status": "resolved" if region else "unknown",
+                                }
+                                if h_acc is not None:
+                                    try:
+                                        payload_data["horizontal_accuracy_meters"] = number(h_acc)
+                                    except (ValueError, TypeError):
+                                        pass
+                                if isinstance(motion, list) and motion:
+                                    payload_data["motion"] = motion
+                                if isinstance(wifi_name, str) and wifi_name.strip():
+                                    payload_data["wifi"] = wifi_name.strip()
+                                if altitude is not None:
+                                    try:
+                                        payload_data["altitude_meters"] = number(altitude)
+                                    except (ValueError, TypeError):
+                                        pass
+                                signature = digest([observed.isoformat(), lon, lat])
+                                event = self.event(
+                                    "location",
+                                    observed,
+                                    "收到一条米级精度位置记录。",
+                                    payload_data,
+                                    f"{line}:{index}",
+                                    path=path,
+                                    line=line,
+                                )
+                                self.emit(events, event, store, signature, signature, since)
+                            except (ValueError, TypeError, OverflowError):
+                                self.last_status.bad_rows += 1
+                    elif isinstance(batch.get("points"), list):
+                        # 2026-11-23 起手机发 JARVIS v2 轨迹（points: [{t,lat,lon,…}]），
+                        # 与 Overland 批次共用 digest 里那一份 _points_from_batch。
+                        parsed = _points_from_batch(batch)
+                        self.last_status.bad_rows += max(
+                            0, len(cast(list[object], batch["points"])) - len(parsed)
+                        )
+                        for index, item in enumerate(parsed):
+                            try:
+                                lat, lon = float(item["lat"]), float(item["lon"])
+                                region = None
+                                if self.resolver is not None:
+                                    region = administrative_name(self.resolver(lat, lon))
+                                # _points_from_batch 已返回 datetime；这里不能再 parse_time
+                                # （对非 str 它会 raise ValueError，"missing event timestamp"）。
+                                observed = item["observed_at"]
+                            except (KeyError, TypeError, ValueError, OverflowError):
+                                self.last_status.bad_rows += 1
+                                continue
                             signature = digest([observed.isoformat(), lon, lat])
                             event = self.event(
                                 "location",
                                 observed,
                                 "收到一条米级精度位置记录。",
-                                payload_data,
+                                {
+                                    "lon": round(lon, 7),
+                                    "lat": round(lat, 7),
+                                    "precision": "meter",
+                                    "region": region,
+                                    "region_status": "resolved" if region else "unknown",
+                                },
                                 f"{line}:{index}",
                                 path=path,
                                 line=line,
                             )
                             self.emit(events, event, store, signature, signature, since)
-                        except (ValueError, TypeError, OverflowError):
-                            self.last_status.bad_rows += 1
+                    else:
+                        self.last_status.bad_rows += 1
         except OSError:
             return self.unavailable()
         return events

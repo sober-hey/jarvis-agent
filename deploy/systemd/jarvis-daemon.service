@@ -26,13 +26,19 @@ Group=jarvis
 WorkingDirectory=/opt/jarvis
 Environment=PYTHONUNBUFFERED=1
 Environment=JARVIS_HOME=/var/lib/jarvis
-# 密钥不进环境变量、不进 /proc/environ：由 systemd 复制进 tmpfs 私有目录，
-# 程序从 $CREDENTIALS_DIRECTORY 读。
-LoadCredential=jarvis-api-key:/etc/jarvis/api.key
-LoadCredential=jarvis-dashscope-key:/etc/jarvis/dashscope.key
+# ENG-006: LoadCredential= copies files into $CREDENTIALS_DIRECTORY mode 0400,
+# but product_config.read_key/read_config require a *0600* file owned by the
+# running UID (packaging/product_config.py _check_owner_mode/read_key). A 0400
+# credential can never satisfy that check, and nothing in this repo reads
+# $CREDENTIALS_DIRECTORY anyway. Fix (option a, see deploy/README.md): run as
+# the dedicated `jarvis` user and hand it 0600 files directly; systemd still
+# keeps them out of the unit file and out of argv (only paths are arguments).
+# ConfigurationDirectoryMode=0700 makes systemd create/own /etc/jarvis as
+# jarvis:jarvis 0700, which is what read_config's parent-directory check wants.
 StateDirectory=jarvis
 LogsDirectory=jarvis
 ConfigurationDirectory=jarvis
+ConfigurationDirectoryMode=0700
 
 ProtectSystem=strict
 ProtectHome=yes
@@ -44,7 +50,13 @@ ReadWritePaths=/var/lib/jarvis
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
 SystemCallArchitectures=native
 
-ExecStart=/opt/jarvis/.venv/bin/python /opt/jarvis/packaging/jarvis_daemon.py --data-dir /var/lib/jarvis/loop-data
+# ENG-006: jarvis_daemon.py's argparse only accepts --data-root (required),
+# plus --config/--key-file for Wiring.create's product mode (daemon_wiring.py
+# requires a non-empty config in that mode). The daemon also imports the
+# model engine, which hard-requires the engine-venv (Python 3.14), not the
+# repo .venv (3.12) -- see deploy/launchd/README.md for the same requirement
+# on macOS. Build it first with scripts/build_engine_runtime.sh.
+ExecStart=/opt/jarvis/packaging/runtime/engine-venv/bin/python3 -B /opt/jarvis/packaging/jarvis_daemon.py --data-root /var/lib/jarvis/loop-data --config /etc/jarvis/config.json --key-file /etc/jarvis/api.key
 
 [Install]
 WantedBy=multi-user.target

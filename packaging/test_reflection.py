@@ -5,12 +5,14 @@ from __future__ import annotations
 import importlib
 import json
 import os
+import shutil
 import sqlite3
 import tempfile
 import unittest
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 DAY = "2026-10-14"
 STAMP = "2026-10-14T12:00:00+08:00"
@@ -206,7 +208,10 @@ class ReflectionTests(unittest.TestCase):
         self.assertEqual(len(lessons[0]["sources"]), 2)
         self.assertEqual(lessons[0]["kind"], "jarvis_self_knowledge")
 
-    def test_invalid_json_is_logged_and_skipped_without_retry_or_lessons(self) -> None:
+    def test_invalid_json_is_retried_once_then_logged_and_skipped(self) -> None:
+        # 契约变更（D10，Sir 已授权）：坏 JSON 或模型调用失败会先重试一次再判定作废——
+        # 偶发的一次坏响应不该让一整天的复盘消失。断言仍然从严：**恰好**两次调用、
+        # 状态 invalid、不写 lessons、只留一条记录。
         module = self.module()
         digest = module.collect_day(DAY, self.root)
         calls: list[str] = []
@@ -215,9 +220,13 @@ class ReflectionTests(unittest.TestCase):
             calls.append(prompt)
             return "not JSON"
 
+        first = module.reflect(digest, self.root, model=model)
+        self.assertEqual(first["status"], "invalid")
+        self.assertEqual(len(calls), 2, "a malformed reply must be asked exactly twice")
+        self.assertIn("2 attempt", first["error"])
+        # 作废后仍然只缓存一次，不会因为再调一次而重新打模型
         self.assertEqual(module.reflect(digest, self.root, model=model)["status"], "invalid")
-        self.assertEqual(module.reflect(digest, self.root, model=model)["status"], "invalid")
-        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(calls), 2)
         self.assertEqual(module.lessons_for_context(8, self.root), [])
         with sqlite3.connect(self.root / "reflection.db") as db:
             self.assertEqual(
@@ -264,6 +273,50 @@ class ReflectionTests(unittest.TestCase):
         value["lessons"] = []
         self.assertEqual(module.validate_reflection(json.dumps(value), digest), value)
 
+    def test_source_digest_stays_bounded_on_a_huge_day(self) -> None:
+        """一天上万条事件时，落库的 source_digest 仍然只有哈希 + 有界 id。"""
+        fixture(self.root)
+        module = self.module()
+        digest = module.collect_day(DAY, self.root)
+        for index in range(800):
+            digest["events"].append({"id": f"ev-bulk-{index:04d}", "kind": "event"})
+        value = sample(digest)
+        module.reflect(digest, self.root, model=lambda prompt: json.dumps(value))
+
+        db = sqlite3.connect(self.root / "reflection.db")
+        db.row_factory = sqlite3.Row
+        try:
+            row = db.execute("SELECT source_digest FROM reflections WHERE day=?", (DAY,)).fetchone()
+        finally:
+            db.close()
+        assert row is not None
+        stored = json.loads(row["source_digest"])
+        self.assertEqual(stored["sha256"], module._digest_hash(digest))
+        self.assertEqual(stored["event_count"], len(digest["events"]))
+        self.assertEqual(len(stored["event_ids"]), module.MAX_SOURCE_IDS)
+        self.assertTrue(stored["event_ids_truncated"])
+        self.assertLess(len(row["source_digest"]), 64 * 1024)
+
+    def test_small_day_keeps_every_event_id(self) -> None:
+        """不到上限的日子：id 一个不少，也不打截断标记（防止为了瘦身丢证据）。"""
+        fixture(self.root)
+        module = self.module()
+        digest = module.collect_day(DAY, self.root)
+        value = sample(digest)
+        module.reflect(digest, self.root, model=lambda prompt: json.dumps(value))
+
+        db = sqlite3.connect(self.root / "reflection.db")
+        db.row_factory = sqlite3.Row
+        try:
+            row = db.execute("SELECT source_digest FROM reflections WHERE day=?", (DAY,)).fetchone()
+        finally:
+            db.close()
+        assert row is not None
+        stored = json.loads(row["source_digest"])
+        self.assertEqual(stored["event_ids"], sorted(module._expected_digest_ids(digest)))
+        self.assertEqual(stored["event_count"], len(digest["events"]))
+        self.assertNotIn("event_ids_truncated", stored)
+
     def test_interrupted_day_is_not_automatically_retried(self) -> None:
         module = self.module()
         digest = module.collect_day(DAY, self.root)
@@ -304,6 +357,127 @@ class ReflectionTests(unittest.TestCase):
         self.assertTrue(any(t["time_basis"] == "file_mtime" for t in digest["failed_tasks"]))
 
 
+class MindDbReflectionScopeTests(unittest.TestCase):
+    """BRAIN-007: reflection must not copy/fully-materialize mind.db."""
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory(prefix="reflection-mind-db-")
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name).resolve()
+
+    def module(self) -> Any:
+        return importlib.import_module("reflection")
+
+    def test_mind_db_is_read_live_without_snapshot_copy(self) -> None:
+        fixture(self.root)
+        # Plumbing categories reflection must skip (model_call carries a full
+        # model context and dominates mind.db's row count in production,
+        # per BRAIN-004/005/015); the single real "thought" row from
+        # fixture() must still surface untouched.
+        with sqlite3.connect(self.root / "mind.db") as db:
+            db.executemany(
+                "INSERT INTO entries VALUES(?,?,?,?)",
+                [
+                    (f"call-{i}", STAMP, "model_call", json.dumps({"context": "x" * 200}))
+                    for i in range(500)
+                ],
+            )
+        copied: list[str] = []
+        original_copy = shutil.copyfile
+
+        def spy(src: Any, dst: Any) -> Any:
+            copied.append(Path(src).name)
+            return original_copy(src, dst)
+
+        with patch("reflection.shutil.copyfile", spy):
+            digest = self.module().collect_day(DAY, self.root)
+        self.assertNotIn("mind.db", copied)
+        self.assertNotIn("mind.db-wal", copied)
+        self.assertIn("state.db", copied)  # other sources still use the snapshot path
+        self.assertEqual(len(digest["thoughts"]), 1)  # the 500 model_call rows are excluded
+
+    def test_action_request_is_included_model_call_is_excluded(self) -> None:
+        # BRAIN-007 follow-up: MIND_REFLECTION_EXCLUDED_CATEGORIES is a
+        # blacklist, not a whitelist. action_request (JARVIS deciding what to
+        # ask Sir or what action to take) must surface even though nobody
+        # explicitly allow-listed it; model_call (raw model context) must not.
+        fixture(self.root)
+        with sqlite3.connect(self.root / "mind.db") as db:
+            db.execute(
+                "INSERT INTO entries VALUES(?,?,?,?)",
+                (
+                    "ar1",
+                    STAMP,
+                    "action_request",
+                    json.dumps({"question": {"text": "Sir 偏好确认"}}, ensure_ascii=False),
+                ),
+            )
+            db.execute(
+                "INSERT INTO entries VALUES(?,?,?,?)",
+                ("call1", STAMP, "model_call", json.dumps({"context": "x" * 200})),
+            )
+        digest = self.module().collect_day(DAY, self.root)
+        self.assertEqual(len(digest["thoughts"]), 2)  # fixture's thought + action_request
+        ids = {row["id"] for row in digest["thoughts"]}
+        self.assertIn("thought:ar1", ids)
+        self.assertFalse(any(row["id"] == "thought:call1" for row in digest["thoughts"]))
+        module = self.module()
+        self.assertIn("model_call", module.MIND_REFLECTION_EXCLUDED_CATEGORIES)
+        self.assertNotIn("action_request", module.MIND_REFLECTION_EXCLUDED_CATEGORIES)
+        # model_error carries error_type/cause_type -- review material, kept.
+        self.assertNotIn("model_error", module.MIND_REFLECTION_EXCLUDED_CATEGORIES)
+        # Pure id-link bookkeeping rows are dropped; suspensions (with a reason) stay.
+        self.assertIn("daemon_sense_consumed", module.MIND_REFLECTION_EXCLUDED_CATEGORIES)
+        self.assertNotIn("daemon_sense_suspended", module.MIND_REFLECTION_EXCLUDED_CATEGORIES)
+
+    def test_model_error_reaches_the_reflection_digest(self) -> None:
+        fixture(self.root)
+        with sqlite3.connect(self.root / "mind.db") as db:
+            db.execute(
+                "INSERT INTO entries VALUES(?,?,?,?)",
+                ("err1", STAMP, "model_error", json.dumps({"error_type": "allowance"})),
+            )
+        digest = self.module().collect_day(DAY, self.root)
+        self.assertIn("thought:err1", {row["id"] for row in digest["thoughts"]})
+
+    def test_symlinked_mind_db_is_refused_and_warned(self) -> None:
+        fixture(self.root)
+        real = self.root / "real-mind.db"
+        shutil.copyfile(self.root / "mind.db", real)
+        (self.root / "mind.db").unlink()
+        (self.root / "mind.db").symlink_to(real)
+        digest = self.module().collect_day(DAY, self.root)
+        self.assertIn("mind.db unavailable", digest["warnings"])
+        self.assertEqual(digest["thoughts"], [])
+
+    def test_affect_db_safety_failure_is_warned_not_silent(self) -> None:
+        # _safe_db refuses a source with nlink != 1 (defense against a
+        # hardlink trick); _read_optional used to swallow that failure
+        # without any warning when the file otherwise exists.
+        fixture(self.root)
+        os.link(self.root / "affect.db", self.root / "affect.db.hardlink")
+        digest = self.module().collect_day(DAY, self.root)
+        self.assertIn("affect.db unavailable", digest["warnings"])
+
+    def test_source_digest_does_not_duplicate_full_day_payloads(self) -> None:
+        fixture(self.root)
+        module = self.module()
+        digest = module.collect_day(DAY, self.root)
+        good = sample(digest)
+        good["lessons"][0]["evidence_ids"] = [row["id"] for row in digest["events"]]
+        module.reflect(digest, self.root, model=lambda prompt: json.dumps(good, ensure_ascii=False))
+        with sqlite3.connect(self.root / "reflection.db") as db:
+            stored = db.execute(
+                "SELECT source_digest FROM reflections WHERE day=?", (DAY,)
+            ).fetchone()[0]
+        parsed = json.loads(stored)
+        self.assertEqual(set(parsed), {"sha256", "event_ids", "event_count"})
+        self.assertEqual(sorted(parsed["event_ids"]), sorted(row["id"] for row in digest["events"]))
+        # Must not be bloated with full per-event payload text (conversation
+        # content, task error strings, ...) duplicated into reflection.db.
+        self.assertLess(len(stored), 2000)
+
+
 class SelfEvaluationTests(unittest.TestCase):
     def hook(self):
         import importlib
@@ -313,7 +487,8 @@ class SelfEvaluationTests(unittest.TestCase):
 
     def test_honest_schema_identity_algorithm_and_fresh_timestamp(self):
         import json
-        from datetime import UTC, datetime
+        from datetime import datetime
+
 
         _module, hook = self.hook()
         before = datetime.now(UTC)
@@ -345,11 +520,11 @@ class SelfEvaluationTests(unittest.TestCase):
         json.dumps(report, allow_nan=False)
 
     def test_metadata_is_io_free_without_initialized_store_or_credentials(self):
-        from pathlib import Path
-        import sqlite3
-        import socket
-        import subprocess
         import os
+        import socket
+        import sqlite3
+        import subprocess
+        from pathlib import Path
         from unittest.mock import patch
 
         _module, hook = self.hook()
@@ -368,6 +543,59 @@ class SelfEvaluationTests(unittest.TestCase):
         self.assertNotIn("mutation sentinel", second["known_limitations"])
         self.assertTrue(second["improvement_directions"])
         self.assertEqual(second["module"], "reflection")
+
+
+class TimezoneTests(unittest.TestCase):
+    """BRAIN-018: reflection date boundaries must follow CST regardless of server timezone."""
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory(prefix="reflection-tz-")
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name).resolve()
+
+    def module(self) -> Any:
+        return importlib.import_module("reflection")
+
+    def test_timestamp_classification_uses_cst_not_local(self) -> None:
+        """A Unix timestamp that is 'yesterday' in UTC but 'today' in CST must be classified today."""
+        import reflection as mod
+
+        # 2026-10-14 00:30:00 CST = 2026-10-13 16:30:00 UTC
+        # In UTC this is October 13; in CST it is October 14.
+        cst_midnight_plus_30m = datetime(2026, 10, 14, 0, 30, 0, tzinfo=mod._CST)
+        ts = cst_midnight_plus_30m.timestamp()
+
+        result = mod._when(ts)
+        from datetime import date
+        self.assertEqual(result, date(2026, 10, 14), msg="timestamp should be classified as CST date")
+
+    def test_aware_isoformat_string_converted_to_cst_date(self) -> None:
+        """An ISO string with UTC offset is converted to CST before extracting the date."""
+        from datetime import date
+
+        import reflection as mod
+
+        # 2026-10-13T23:30:00Z  → CST = 2026-10-14T07:30:00+08:00 → date 2026-10-14
+        result = mod._when("2026-10-13T23:30:00Z")
+        self.assertEqual(result, date(2026, 10, 14))
+
+    def test_non_cst_server_does_not_shift_collect_day_target(self) -> None:
+        """collect_day with a CST-aware stamp from a UTC-only server returns the right day."""
+        import reflection as mod
+
+        fixture(self.root)
+        # Simulate what happens when the machine runs on UTC but records were stamped with +08:00.
+        # The digest should contain the expected items for DAY (2026-10-14 CST).
+        digest = mod.collect_day(DAY, self.root)
+        self.assertEqual(digest["conversation"]["count"], 3)
+
+    def test_cst_module_constant_has_correct_utcoffset(self) -> None:
+        from datetime import timedelta
+
+        import reflection as mod
+
+        sample = datetime(2026, 1, 1, tzinfo=mod._CST)
+        self.assertEqual(sample.utcoffset(), timedelta(hours=8))
 
 
 if __name__ == "__main__":

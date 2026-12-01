@@ -20,7 +20,7 @@ import product_home
 from health_alert import HealthAlertManager
 from health_analyzer import HealthAnalyzer
 from health_rules import HealthRules
-from health_scheduler import HealthScheduler
+from health_scheduler import CRITICAL_AUTHOR_DEADLINE, HealthScheduler
 from inner_loop import MindStore
 from knowledge_graph import KnowledgeGraph
 
@@ -36,16 +36,55 @@ class FakeClock:
 
 
 class FakeOutreach:
-    def __init__(self):
+    """Stub double for Outreach's two delivery paths.
+
+    ``enqueue_intent`` renders synthetically and *instantly*: in production
+    the daemon's own ``Wiring.dispatch()`` tick drives ``dispatch_intents``
+    independently and far more often than HealthScheduler's own poll, so by
+    the time HealthScheduler next checks, the intent has very likely already
+    been rendered. This fake models that steady state so tests exercise the
+    "model already authored it" path deterministically, without needing a
+    real render pipeline. The real-Outreach, no-render-ever case (the safety
+    exception actually firing) is covered separately in
+    ``test_durable_outreach_recovers_enqueue_before_save_crash``.
+    """
+
+    def __init__(self, root: Path):
         self.messages: list[dict[str, Any]] = []
+        self.intents: list[dict[str, Any]] = []
         self.fail = False
+        self.db_path = root / "fake-outreach.db"
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            conn.execute("CREATE TABLE messages(id TEXT, dedupe_key TEXT)")
+            conn.execute(
+                "CREATE TABLE intents(id TEXT PRIMARY KEY, status TEXT, delivery_key TEXT)"
+            )
+            conn.execute("CREATE TABLE deliveries(key TEXT PRIMARY KEY, text TEXT)")
 
     def enqueue(self, text: str, **kwargs: Any) -> str:
         if self.fail:
             raise RuntimeError("synthetic outreach failure")
         identity = f"outreach-{len(self.messages)}"
         self.messages.append({"id": identity, "text": text, **kwargs})
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            conn.execute(
+                "INSERT INTO messages VALUES(?,?)", (identity, kwargs.get("dedupe_key"))
+            )
         return identity
+
+    def enqueue_intent(self, intent: dict[str, Any], *, now: Any = None) -> str:
+        if self.fail:
+            raise RuntimeError("synthetic outreach failure")
+        self.intents.append(intent)
+        key = intent["id"]
+        delivery_key = "delivery-" + key
+        text = f"[synthetic-render] {intent['reason']}"
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO intents VALUES(?,?,?)", (key, "committed", delivery_key)
+            )
+            conn.execute("INSERT OR REPLACE INTO deliveries VALUES(?,?)", (delivery_key, text))
+        return key
 
 
 class SchedulerTests(unittest.TestCase):
@@ -71,7 +110,7 @@ class SchedulerTests(unittest.TestCase):
         self.mind = MindStore(self.root)
         self.kg = KnowledgeGraph(self.root)
         self.manager = HealthAlertManager(self.root, self.kg)
-        self.outreach = FakeOutreach()
+        self.outreach = FakeOutreach(self.root)
         self.analyzer = HealthAnalyzer(self.db, self.root)
         self.schedulers: list[HealthScheduler] = []
         self.addCleanup(self.temp.cleanup)
@@ -154,13 +193,12 @@ class SchedulerTests(unittest.TestCase):
         self.run_tick(obj)
         self.run_tick(obj)
         self.run_tick(self.scheduler())
-        self.assertEqual(len(self.outreach.messages), 1)
+        self.assertEqual(len(self.outreach.intents), 1)
         self.assertEqual(len(self.reports()), 1)
-        msg = self.outreach.messages[0]
-        self.assertEqual(msg["urgency"], "normal")
-        self.assertTrue(msg["text"].startswith("Sir：\n\n"))
-        self.assertTrue(msg["text"].endswith("\n\nJARVIS"))
-        self.assertLessEqual(len(msg["text"].split("\n\n")[1]), 300)
+        intent = self.outreach.intents[0]
+        self.assertEqual(intent["urgency"], "normal")
+        self.assertEqual(intent["kind"], "health_daily_report")
+        self.assertTrue(intent["non_diagnostic"])
         self.assertEqual(
             set(self.reports()[0]["payload"]["metrics"]),
             {"heart_rate", "sleep", "steps", "spo2", "temperature"},
@@ -209,7 +247,7 @@ class SchedulerTests(unittest.TestCase):
         report = self.reports()[0]["payload"]
         self.assertTrue(all(v["status"] == "missing" for v in report["metrics"].values()))
         self.assertIsNone(report["context"]["last_computer_activity_at"])
-        self.assertIn("缺测", report["body"])
+        self.assertIn("missing_data_is_not_healthy", report["guidance"])
         self.assertFalse(any(e["edge_type"] == "caused_by" for e in self.kg.get_all_edges()))
 
     def test_night_context_browser_minimization_and_precedes_only(self):
@@ -279,7 +317,7 @@ class SchedulerTests(unittest.TestCase):
         self.clock.value += timedelta(seconds=61)
         self.run_tick(self.scheduler())
         self.assertEqual(len(self.reports()), 1)
-        self.assertEqual(len(self.outreach.messages), 1)
+        self.assertEqual(len(self.outreach.intents), 1)
 
     def test_timezone_and_next_day(self):
         self.seed()
@@ -366,6 +404,13 @@ class SchedulerTests(unittest.TestCase):
             self.clock,
         )
         self.schedulers.append(obj)
+        # First tick: the intent is enqueued durably, but nothing in this test
+        # ever renders it (no Wiring.dispatch loop is running), so it stays
+        # unauthored. Deadline not yet elapsed -> no message_id yet, no crash.
+        self.run_tick(obj)
+        with closing(sqlite3.connect(durable.db_path)) as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM messages").fetchone()[0], 0)
+        self.clock.value += CRITICAL_AUTHOR_DEADLINE + timedelta(seconds=1)
         original = obj._save  # pyright: ignore[reportPrivateUsage] -- crash injection seam
         failed = False
 
@@ -379,6 +424,10 @@ class SchedulerTests(unittest.TestCase):
         with patch.object(obj, "_save", side_effect=save):
             obj.tick()
             self.assertTrue(obj.wait(10))
+            # The safety-exception system notice already reached Outreach's
+            # durable messages table before the synthetic crash -- the crash
+            # only prevented the *local* journal from recording message_id.
+            self.assertEqual(obj.self_evaluate()["last_error_type"], "OSError")
         self.clock.value += timedelta(minutes=1)
         recovered = HealthScheduler(
             self.root,
@@ -395,6 +444,43 @@ class SchedulerTests(unittest.TestCase):
             self.assertEqual(
                 conn.execute("SELECT count(*) FROM messages WHERE urgency='high'").fetchone()[0], 1
             )
+
+    def test_system_notice_withdraws_unauthored_intent_so_event_is_sent_once(self):
+        self.seed(critical=True)
+        from outreach import Outreach
+
+        durable = Outreach(self.root)
+        obj = HealthScheduler(
+            self.root,
+            self.analyzer,
+            HealthRules(self.root),
+            self.manager,
+            durable,
+            self.mind,
+            self.clock,
+        )
+        self.schedulers.append(obj)
+        self.run_tick(obj)
+        self.clock.value += CRITICAL_AUTHOR_DEADLINE + timedelta(seconds=1)
+        self.run_tick(obj)
+        with closing(sqlite3.connect(durable.db_path)) as conn:
+            statuses = [
+                row[0]
+                for row in conn.execute(
+                    "SELECT status FROM intents WHERE json_extract(payload,'$.kind')='health_alert'"
+                )
+            ]
+        self.assertEqual(statuses, ["withdrawn"])
+        # A later model recovery must not deliver the same event a second time
+        # (the unrelated daily report may still be authored).
+        rendered: list[str] = []
+
+        def author(item: dict[str, Any]) -> dict[str, Any]:
+            rendered.append(str(item.get("kind")))
+            return {"text": "synthetic", "channel": "web"}
+
+        durable.dispatch_intents(self.clock.value + timedelta(hours=1), render=author)
+        self.assertNotIn("health_alert", rendered)
 
     def test_dry_run_has_no_outreach_or_persistence(self):
         self.seed(critical=True)

@@ -13,6 +13,7 @@ import unittest
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock, patch
 
 ENTRY = Path(__file__).with_name("supervisor.py")
 ADAPTER = Path(__file__).with_name("supervisor_components.py")
@@ -729,6 +730,185 @@ class SupervisorTests(unittest.TestCase):
         worker = supervisor.Supervisor(self.root, (runtime.spec,))
         worker.observe(runtime, {reused.pid: reused, unrelated.pid: unrelated})
         self.assertNotIn(unrelated.pid, runtime.witnessed)
+
+
+class CircuitBreakerAndProcessTableTests(unittest.TestCase):
+    """ENG-007 unit coverage for Supervisor._maybe_restart (half-open retry,
+    extracted from run()'s loop so it can be driven without a live run()
+    loop or real subprocesses) and Supervisor._table (cached, fault-tolerant
+    ps wrapper). Fake clock (patched time.monotonic) and, for the process
+    table, a fake process_table() -- no real sleeping for
+    restart.circuit_reset_after and no dependency on a real `ps` failure.
+    """
+
+    folder: tempfile.TemporaryDirectory[str]
+    root: Path
+
+    def setUp(self) -> None:
+        self.folder = tempfile.TemporaryDirectory(prefix="jarvis-supervisor-breaker-test-")
+        self.root = Path(self.folder.name)
+
+    def tearDown(self) -> None:
+        self.folder.cleanup()
+
+    def events(self) -> list[dict[str, Any]]:
+        path = self.root / "supervisor.log"
+        return [json.loads(row) for row in path.read_text().splitlines()] if path.exists() else []
+
+    def _runtime(self, **restart_overrides: Any) -> tuple[Any, Any]:
+        import supervisor
+        from supervisor_components import Component, Health, Restart
+
+        options: dict[str, Any] = {
+            "base_delay": 1,
+            "crash_limit": 1,
+            "crash_window": 1,  # short: a half-open retry's own failure, which
+            # only happens after circuit_reset_after, finds old failures aged out
+            "stable_after": 1000,
+            "circuit_reset_after": 5,  # "极短" cooldown; fake clock makes this
+            # instant to test instead of waiting out a real 300s default
+            **restart_overrides,
+        }
+        runtime = supervisor.Runtime(
+            Component(
+                "breaker",
+                (sys.executable,),
+                Health("heartbeat", str(self.root / "beat")),
+                Restart(**options),
+            )
+        )
+        worker = supervisor.Supervisor(self.root, (runtime.spec,))
+        return worker, runtime
+
+    def test_half_open_retry_success_restores_healthy_and_clears_failures(self) -> None:
+        """(a) circuit opens, cooldown elapses, the one half-open retry
+        launches, and a subsequent successful probe restores healthy -- (d)
+        once that recovered run has been up for restart.stable_after, the
+        failure history used to decide the *next* circuit-open is cleared,
+        exactly as for an ordinary (non-circuit) restart.
+        """
+        import supervisor
+
+        worker, runtime = self._runtime()
+        with patch.object(supervisor.time, "monotonic", return_value=1000.0):
+            worker.failed(runtime, "first crash")
+        self.assertEqual(runtime.state, "circuit_open")
+        self.assertEqual(runtime.retry_at, 1005.0)  # 1000 + circuit_reset_after=5
+
+        launched: list[int] = []
+
+        def fake_launch(target: Any) -> None:
+            launched.append(1)
+            target.process = Mock(pid=4242)
+            target.identity = Mock()
+            target.state = "starting"
+
+        with patch.object(worker, "launch", side_effect=fake_launch):
+            worker._maybe_restart(runtime, 1005.0)  # now >= retry_at
+        self.assertEqual(launched, [1])
+        self.assertEqual(runtime.restart_count, 1)
+        self.assertTrue(any(row["event"] == "circuit_half_open" for row in self.events()))
+        self.assertEqual(runtime.state, "starting")
+
+        # The retry's own probe succeeds next tick -- mark_healthy is what
+        # run()'s loop calls once the health check passes.
+        with patch.object(supervisor.time, "monotonic", return_value=1005.5):
+            worker.mark_healthy(runtime, None)
+        self.assertEqual(runtime.state, "healthy")
+
+        # (d) stays up long enough to count as stable, then crashes again:
+        # the pre-circuit-open failure history must not still be counted
+        # (regardless of what the fresh single failure does to state --
+        # that depends on crash_limit, not on this reset).
+        runtime.started = 1005.0
+        with (
+            patch.object(worker, "cleanup"),  # process is a bare Mock; only the
+            # failure bookkeeping (failures/streak) is under test here
+            patch.object(supervisor.time, "monotonic", return_value=1005.0 + 1000),
+        ):
+            worker.failed(runtime, "second crash, long after recovery")
+        self.assertEqual(len(runtime.failures), 1)
+        self.assertEqual(runtime.streak, 1)
+
+    def test_half_open_retry_failure_resumes_normal_backoff_not_reopen(self) -> None:
+        """(b) the half-open retry itself crashes again: because
+        circuit_reset_after (5s) outlives crash_window (1s) here, both
+        pre-open failures have aged out of the deque by the time the retry
+        fails, so it resumes ordinary exponential backoff instead of
+        reopening the circuit immediately (see README-supervisor.md).
+        """
+        import supervisor
+
+        worker, runtime = self._runtime(crash_limit=2)
+
+        with patch.object(supervisor.time, "monotonic", return_value=2000.0):
+            worker.failed(runtime, "first crash")
+        self.assertEqual(runtime.state, "backoff")  # below crash_limit=2 so far
+
+        runtime.started = 2000.5
+        with patch.object(supervisor.time, "monotonic", return_value=2001.0):
+            worker.failed(runtime, "second crash, still within crash_window")
+        self.assertEqual(runtime.state, "circuit_open")
+        self.assertEqual(runtime.retry_at, 2006.0)  # 2001 + circuit_reset_after=5
+
+        def fake_launch(target: Any) -> None:
+            target.process = Mock(pid=4343)
+            target.identity = Mock()
+            target.state = "starting"
+
+        with patch.object(worker, "launch", side_effect=fake_launch):
+            worker._maybe_restart(runtime, 2006.0)
+        runtime.started = 2006.0
+
+        # Retry fails almost immediately (elapsed well under stable_after).
+        with (
+            patch.object(worker, "cleanup"),  # process is a bare Mock; only the
+            # failure bookkeeping (failures/streak/state) is under test here
+            patch.object(supervisor.time, "monotonic", return_value=2006.3),
+        ):
+            worker.failed(runtime, "half-open retry failed")
+        self.assertEqual(runtime.state, "backoff")
+        self.assertEqual(len(runtime.failures), 1)  # the two 2000/2001 failures aged out
+        self.assertEqual(self.events()[-1]["event"], "restart_scheduled")
+        self.assertNotEqual(self.events()[-1]["event"], "circuit_open")
+
+    def test_process_table_reuses_cached_snapshot_through_five_failures_then_escalates(
+        self,
+    ) -> None:
+        """(c) a handful of consecutive `ps` failures reuse the last good
+        snapshot (never collecting/raising on a merely-busy or sandboxed
+        host); the 6th consecutive failure -- past TABLE_FAILURE_LIMIT=5 --
+        propagates, so run()'s outer handler can escalate normally. A fake
+        process_table(), not a real `ps` fault, drives the failures.
+        """
+        import supervisor
+
+        worker = supervisor.Supervisor(self.root, ())
+        good_table = {1: supervisor.Identity(1, 0, 1, 0, "g", "h")}
+        calls = {"n": 0}
+
+        def fake_process_table() -> dict[int, Any]:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return good_table
+            raise OSError("ps unavailable (simulated)")
+
+        clock = iter(float(n) * 10 for n in range(100))
+
+        with (
+            patch.object(supervisor, "process_table", side_effect=fake_process_table),
+            patch.object(supervisor.time, "monotonic", side_effect=lambda: next(clock)),
+        ):
+            self.assertEqual(worker._table(), good_table)  # call 1: real, succeeds
+            for expected_consecutive in range(1, 6):  # calls 2..6: fail, reuse cache
+                self.assertEqual(worker._table(), good_table)
+                self.assertEqual(worker._table_failures, expected_consecutive)
+            with self.assertRaises(OSError):  # call 7: 6th consecutive failure
+                worker._table()
+        self.assertEqual(calls["n"], 7)
+        errors = [row for row in self.events() if row["event"] == "process_table_error"]
+        self.assertEqual(len(errors), 6)
+        self.assertEqual(errors[-1]["consecutive"], 6)
 
 
 if __name__ == "__main__":

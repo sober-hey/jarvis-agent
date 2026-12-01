@@ -19,6 +19,8 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any, cast
 
+import subprocess_env
+
 
 def self_evaluate() -> dict[str, Any]:
     """Describe protocol boundaries without reading config or connecting servers."""
@@ -52,12 +54,33 @@ class _StdioConnection:
     """One serialized JSON-lines stream; nonblocking I/O bounds writes too."""
 
     def __init__(self, command: str, args: list[str], env: dict[str, str]):
+        # env is the server's OWN declared startup configuration from
+        # mcp_servers.json (added via mcp_add_server, itself a model-callable
+        # tool -- this is not necessarily human/operator-authored). Anything
+        # in it that looks like a credential is registered so later tool
+        # output redaction can still strip it, even though it is about to be
+        # passed through to the child verbatim below.
+        for name, value in env.items():
+            if subprocess_env.looks_like_credential(name):
+                subprocess_env.register_secret(value)
         self.process = subprocess.Popen(
             [command, *args],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-            env={**os.environ, **env},
+            # Only an allowlisted base environment is inherited from this
+            # process; env is the server's own declared startup
+            # configuration (mcp_servers.json), passed through verbatim
+            # because the server needs it to function -- NOT because it is
+            # assumed to be operator-authored or safe to leak (see the
+            # register_secret call above and scrubbed_env's docstring).
+            # 服务器自己声明了 HOME（device agent 的 mcp_servers.json 就声明了）就尊重它，
+            # 否则给一个一次性沙箱 HOME。一律强制 sandbox 会把 agent 的 workdir 顶到
+            # HOME 之外，_project_agent_config 会一路往上走到真实家目录并撞上
+            # /Users/sober/.claude → 所有 run 都被拒（2026-11-25 实测）。
+            env=subprocess_env.scrubbed_env(
+                env, trust_extra=True, home=str(env.get("HOME") or "sandbox")
+            ),
             bufsize=0,
             start_new_session=True,
         )
@@ -408,6 +431,9 @@ class MCPBridge:
                 return {
                     "result": None,
                     "error": f"{exc}; tool outcome may be unknown; request was not retried",
+                    # Structured signal for callers (ToolRouter): this is a
+                    # genuinely indeterminate outcome, not a known failure.
+                    "status": "unknown",
                 }
 
     def disconnect(self, name: str) -> dict[str, Any]:

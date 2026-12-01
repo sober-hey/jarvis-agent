@@ -5,7 +5,7 @@ from __future__ import annotations
 import tempfile
 import unittest
 from collections.abc import Callable
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -96,6 +96,21 @@ class IntentTests(unittest.TestCase):
                 self.queue.enqueue_intent(value, now=at(10))
         self.assertEqual(self.queue.dispatch_intents(at(10), render=render), [])
 
+    def test_withdrawn_intent_is_never_rendered_or_delivered(self) -> None:
+        key = self.queue.enqueue_intent(intent("withdraw-me"), now=at(10))
+        self.assertTrue(self.queue.withdraw_intent(key, now=at(10), reason="test"))
+        self.assertFalse(self.queue.withdraw_intent(key, now=at(10)))  # already terminal
+        deliveries = self.queue.dispatch_intents(
+            at(11), render=lambda _: self.fail("withdrawn intent must not be rendered")
+        )
+        self.assertEqual(deliveries, [])
+        self.assertEqual(self.queue.intent_history(key)[-1]["status"], "withdrawn")
+
+    def test_committed_intent_cannot_be_withdrawn(self) -> None:
+        key = self.queue.enqueue_intent(intent("already-done"), now=at(10))
+        self.queue.dispatch_intents(at(10), render=render)
+        self.assertFalse(self.queue.withdraw_intent(key, now=at(11)))
+
     def test_structured_intent_is_durable_and_commits_metadata_with_both_delivery(self) -> None:
         self.assertTrue(hasattr(self.queue, "enqueue_intent"), "structured intent API missing")
         source = intent("stable-one")
@@ -136,9 +151,10 @@ class IntentTests(unittest.TestCase):
         self.assertEqual(len(seen), 1)
 
     def test_quiet_defers_every_nonemergency_until_cst_boundary_without_render(self) -> None:
-        from datetime import UTC
-
-        for urgency in ("low", "normal", "high"):
+        # 2026-10-28: 早上七点半放行的只是“还值得说”的想法。low/normal 在
+        # 午夜生成、被静默压了七个半小时，已经过期（见 outreach.INTENT_TTL），
+        # 放行时必须过期而不是把一句昨夜的话补发给 Sir；high 仍然放行。
+        for urgency, expected in (("low", 0), ("normal", 0), ("high", 1)):
             with self.subTest(urgency=urgency):
                 queue = Outreach(self.root / urgency)
                 queue.enqueue_intent(intent(urgency, urgency=urgency), now=at(0))
@@ -153,12 +169,18 @@ class IntentTests(unittest.TestCase):
                 )
                 self.assertEqual(seen, [])
                 queue = Outreach(self.root / urgency)
-                self.assertEqual(len(queue.dispatch_intents(at(7, 30), render=author)), 1)
-                self.assertEqual(seen, [urgency])
+                self.assertEqual(
+                    len(queue.dispatch_intents(at(7, 30), render=author)), expected
+                )
+                self.assertEqual(seen, [urgency] if expected else [])
+                if not expected:
+                    self.assertEqual(queue.intent_history(urgency)[-1]["status"], "expired")
 
     def test_reason_dedupe_includes_old_queued_items_and_six_hour_sent_window(self) -> None:
         queue = self.queue
-        original = intent("original", reason="same-source-change")
+        # high on purpose: this test is about the dedupe window, not freshness, and
+        # a low/normal intent queued at midnight now expires before 08:00.
+        original = intent("original", urgency="high", reason="same-source-change")
         queue.enqueue_intent(original, now=at(0))
         queue.enqueue_intent(intent("queued-duplicate", reason=original["reason"]), now=at(8))
         self.assertEqual(len(queue.dispatch_intents(at(8), render=render)), 1)
@@ -249,7 +271,7 @@ class IntentTests(unittest.TestCase):
         restarted.enqueue_intent(quiet, now=at(2, day=17))
         self.assertEqual(restarted.dispatch_intents(at(2, day=17), render=render, online=False), [])
 
-    def test_renderer_failure_or_invalid_output_degrades_to_minimal_source_fact(self) -> None:
+    def test_renderer_failure_or_invalid_output_never_reaches_sir_and_retries_later(self) -> None:
         def failed(_item: dict[str, Any]) -> dict[str, Any]:
             raise TimeoutError("must not leak model diagnostics to Sir")
 
@@ -267,14 +289,19 @@ class IntentTests(unittest.TestCase):
                     result = queue.dispatch_intents(at(10), render=author)
                 except Exception as error:
                     self.fail(f"renderer failure must degrade, got {type(error).__name__}")
-                self.assertEqual(len(result), 1)
-                self.assertEqual(result[0].text, source["reason"])
-                metadata = queue.delivery_metadata(result[0].key)
-                self.assertIs(metadata["generation_degraded"], True)
-                self.assertTrue(metadata.get("error_type"))
-                self.assertNotIn("diagnostics", result[0].text)
+                # Nothing may ever be committed or delivered from a failed render.
+                self.assertEqual(result, [])
+                self.assertEqual(queue.web_events(), [])
+                self.assertFalse((queue.root / "outbox").exists())
+                self.assertEqual(queue.intent_history(str(index))[-1]["status"], "needs_author")
+                # A later cycle with a working author must still deliver
+                # model-generated words, never the raw internal reason string.
+                later = queue.dispatch_intents(at(11), render=render)
+                self.assertEqual(len(later), 1)
+                self.assertEqual(later[0].text, render(source)["text"])
+                self.assertNotEqual(later[0].text, source["reason"])
 
-    def test_render_unknown_after_process_exit_degrades_without_second_generation(self) -> None:
+    def test_render_unknown_after_process_exit_is_retried_fresh_not_doubled(self) -> None:
         import os
         import subprocess
         import sys
@@ -305,11 +332,20 @@ q.dispatch_intents(datetime.fromisoformat(sys.argv[2]), render=author)
 
         queue = Outreach(self.root)
         result = queue.dispatch_intents(at(10, 1), render=should_not_render)
-        self.assertEqual(seen, [], "unknown generation must never call the author twice")
-        self.assertEqual(len(result), 1)
-        self.assertEqual(result[0].text, source["reason"])
-        self.assertIs(queue.delivery_metadata(result[0].key)["generation_degraded"], True)
-        self.assertEqual(queue.dispatch_intents(at(12), render=should_not_render), [])
+        self.assertEqual(seen, [], "crash recovery must never retry the same stuck attempt inline")
+        # The internal reason string may never be delivered to Sir either.
+        self.assertEqual(result, [])
+        self.assertEqual(queue.intent_history("crashed-author")[-1]["status"], "needs_author")
+
+        def author(item: dict[str, Any]) -> dict[str, Any]:
+            seen.append(item["id"])
+            return render(item)
+
+        later = queue.dispatch_intents(at(12), render=author)
+        self.assertEqual(seen, ["crashed-author"], "a later cycle must retry with a fresh attempt")
+        self.assertEqual(len(later), 1)
+        self.assertEqual(later[0].text, render(source)["text"])
+        self.assertEqual(queue.dispatch_intents(at(13), render=should_not_render), [])
 
     def test_generated_journal_survives_crash_before_delivery_commit(self) -> None:
         from unittest.mock import patch

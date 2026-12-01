@@ -13,10 +13,12 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).parent))
 
+from evidence_support import private_scratch_base
+
 
 class FileChainTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.temp = tempfile.TemporaryDirectory(prefix="jarvis-file-chain-", dir="/Users/sober")
+        self.temp = tempfile.TemporaryDirectory(prefix="jarvis-file-chain-", dir=private_scratch_base())
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.source = self.root / "notes.txt"

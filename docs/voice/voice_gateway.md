@@ -25,6 +25,13 @@ headers receive HTTP 401 before microphone admission. This exposes the LAN and t
 interfaces, so the token is the access boundary; use the same token in native clients
 and do not use a cloud/model key.
 
+`--lan` (default on) also re-probes `en0` while running: every 10 s rebind pass picks
+up a LAN address that appeared after launchd started the gateway, and a changed DHCP
+lease *replaces* the old LAN listener instead of accumulating dead addresses. Re-probing
+only happens on macOS with a token configured. Hosts that fail to bind are retried with
+backoff (10 s doubling to 5 min). `--no-lan` binds loopback + Tailscale only and never
+looks at `en0`.
+
 8765 is now reserved for iPhone/Mac/Watch voice. `web_server.py` defaults to
 **8767** (8766 already belongs to `outreach_server.py`). All explicitly supplied
 Web ports, including `--port 0`, retain their meaning; no live process is stopped
@@ -44,6 +51,141 @@ Brain goes through `voice_port.BrainVoiceSink` → existing launcher/chat entry,
 with `source_channel="voice"`; no second personality or brain is instantiated.
 No model configuration, launch agent, resident service or live timeline is changed
 by installing/testing this module.
+
+## TTS providers, failover and Jarvis timbre
+
+`--tts volcengine` (default; env `JARVIS_TTS_PROVIDER`) speaks with Volcengine
+seed-tts-2.0 MP3 (`voice/voice_volcengine.py`, key `~/.jarvis/volcengine.key`, owner-only
+0600, or `VOLCENGINE_API_KEY` only when that file is absent); `--tts bailian` uses the
+Bailian custom voice. ASR is always Bailian.
+
+`--tts-fallback` (default on; `--no-tts-fallback` to disable) wraps the chosen vendor
+and the other one in `FailoverSpeech`: a vendor that fails before producing any audio
+is replaced by the other for the same sentence, and the switch is sticky. A failed
+primary cools down for 300 s; the next sentence after that retries it first
+(half-open probe) with its own first-chunk deadline — 4.5 s for Volcengine with
+`timbre_fx=jarvis` and for Bailian REST (both buffer a whole segment first), 3 s for
+Volcengine `timbre_fx=none` — so a slowly failing primary costs that sentence a few
+seconds and the sentence still plays on the backup. The cursor moves as soon as a
+vendor produced its first chunk, so an interrupted sentence still commits the switch.
+If the 90 s synthesis deadline expires before any audio, the vendor is charged one
+failure (and a primary is failed over for the next sentence); a user interrupt or
+disconnect never counts as a vendor failure. A sentence that already sent audio is
+never replayed on the other vendor; local back-pressure (`speech_busy`) never switches.
+The startup preflight logs `volcengine_key_unavailable reason=…` without paths or keys.
+
+Jarvis timbre: `voice/voice_config.json` key `timbre_fx` — `"none"` (default, also
+when the key or file is missing) streams Volcengine chunks unbuffered (Sissi's own
+voice, unprocessed). `"jarvis"` is a manual opt-in that runs each segment through one
+FFmpeg pass (metallic aecho/chorus/EQ chain from GDDXX-Jarvis, MIT; +13 dB make-up gain;
+`alimiter` peak limit 0.89 = -1 dBFS for true-peak headroom), re-encoded at the input's
+sample rate/channels/bitrate (bitrate from all audio frames, Xing/Info frames skipped)
+without ID3 or Xing headers; unknown values behave as `"none"` with a warning. Changes
+need a gateway restart. FFmpeg lookup: `JARVIS_VOICE_FFMPEG` (exclusive when set) → PATH
+→ `/opt/homebrew/bin` → `/usr/local/bin` → `/usr/bin`; startup logs
+`timbre_fx mode=… ffmpeg=found|missing`. Missing/timeout (5 s)/failed FFmpeg falls back
+to the untreated voice, never silence. Loudness (±3 LU) and peak limiting were measured
+with the sandbox's FFmpeg 4.4.2; the production Mac uses Homebrew FFmpeg (a different
+major version), so re-run `voice/tests/test_voice_volcengine.py` there (the loudness /
+loud-input / Xing tests need a real ffmpeg and skip without one) before trusting the
+numbers.
+
+## Language-routed voice: English Piper "Jarvis", Chinese Sissi
+
+`voice_gateway.build_language_routed_speech()` wraps whatever `build_speech()` returns
+(the Volcengine/Bailian `FailoverSpeech` above, unchanged) in
+`voice_piper.LanguageRoutedSpeech`: each reply is spoken in the Piper English "Jarvis"
+voice when `voice_piper.detect_language()` classifies the reply text itself as English
+(CJK character count ≥ max(2, 15% of CJK+Latin letters) → Chinese; any Latin letter
+otherwise → English; digits/symbols only → Chinese), else the existing Chinese voice
+unchanged. A single CJK character embedded in an English reply (e.g. a name) is not
+enough to flip the whole sentence to Chinese, but is stripped before Piper ever sees the
+text (`strip_for_piper`) since its en_GB espeak-ng backend cannot pronounce it.
+
+Piper and its `onnxruntime` dependency are never installed into the main `.venv`
+(`uv sync --frozen` deletes anything not locked there); they live in an isolated venv
+(default `~/.jarvis/piper-venv`, built by `scripts/install_piper_voice.sh`) and are
+reached only through a resident subprocess, `voice/piper_worker.py`, that loads the model
+once and answers one request at a time over a small length-prefixed stdio protocol
+(documented in that file's docstring). Before importing anything that could load the
+model, `piper_worker.py` claims fd 1 for the binary protocol and repoints fd 1/`sys.stdout`
+at stderr, so a stray `print()` from piper/onnxruntime during model load cannot corrupt
+the framing. Once the model is loaded it writes one `ready` frame (with `sample_rate`)
+before reading its first request; `voice_piper.PiperWorkerClient` waits for that frame
+under a separate, longer `WARMUP_TIMEOUT` (60 s) so a slow cold model load is never
+charged against the 15 s per-sentence `REQUEST_TIMEOUT`. The gateway also fires one
+best-effort background warm-up at startup when Piper is available
+(`voice_piper.schedule_warm_up`), so the first real English sentence usually does not pay
+that cold-start cost; a failed warm-up only logs a warning and never blocks startup.
+`PiperWorkerClient` serializes access with an `asyncio.Lock` and kills+reaps the worker on
+timeout or crash, restarting it with exponential backoff (2 s doubling to 60 s) so a
+persistently broken install cannot spin-loop. Its raw PCM is re-encoded with the shared
+`voice_volcengine.resolve_ffmpeg()` to the same MP3 shape the clients expect (24 kHz mono
+64 kbps, no ID3/Xing).
+
+Configuration: `voice_config.json`'s `english_voice` block (`engine`, `python`, `model`,
+`length_scale`; `~` is expanded), overridable by `JARVIS_PIPER_PYTHON` /
+`JARVIS_PIPER_MODEL`. At startup the gateway checks (off the event loop, via
+`voice_piper.probe_piper_availability`) that the python interpreter and model files exist
+*and* that `import piper` actually succeeds under that interpreter (10 s timeout), and
+logs one `english_voice engine=piper status=ready|missing reason=…` line; when not ready,
+English replies are silently spoken by the Chinese voice instead (logged once per gateway
+run, never once per sentence). If Piper fails before producing any audio for one sentence,
+that sentence is spoken by the Chinese voice instead (not replayed twice; the
+`piper_synthesis_failed_before_audio` warning is rate-limited per error type -- first
+occurrence logs immediately, then at most once every 10 minutes with a suppressed count,
+never once per failing sentence); once it has started streaming, a later failure is raised
+like any other mid-sentence TTS failure, same as the Volcengine/Bailian failover above.
+`LanguageRoutedSpeech.prepare_for_text(text)` returns a fresh, call-local route (language +
+stream factory) rather than mutating shared state, so two concurrent sessions speaking
+different languages through the same shared wrapper can never see or clobber each other's
+decision; each `synthesize()` call likewise resolves its own language from its own text.
+`create_stream` on that per-call route is `None` for an English reply (Piper has no PCM
+duplex path, so it always takes the MP3 branch) and otherwise follows the wrapped Chinese
+provider unchanged.
+
+`gateway-status.json` adds `english_voice_ready` (bool) alongside the existing
+`tts_active`/`tts_failovers`/`timbre_applied` fields; `tts_active` reports whichever voice
+*most recently finished* a sentence (`piper` or `volcengine`/`bailian`) -- an approximation
+under concurrent English+Chinese sessions, status/logging only, never used to route audio.
+
+The Piper "Jarvis" voice model (community-trained clone, HF `jgkawell/jarvis` /
+ModelScope `rubintry/jarvis`) has unclear upstream copyright; the owner has authorized
+its use for personal, non-commercial use only — see `scripts/install_piper_voice.sh`.
+
+## Local SenseVoice ASR fallback and emotion/event supplement
+
+`voice_gateway.build_asr_fallback()` probes `~/.jarvis/models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17/`
+(install with `scripts/install_sensevoice.sh`) off the event loop and logs one
+`asr_fallback engine=sensevoice status=ready|missing reason=…` line; the resulting
+`voice_sensevoice.ASRFallback` is injected into every `BailianSpeech`/
+`VolcengineBailianSpeech` instance `build_speech()` constructs (both TTS failover
+candidates' ASR leg is the same Bailian backend), so at most one resident
+`voice/sensevoice_worker.py` subprocess ever exists per gateway run. When the model or
+`sherpa-onnx` is missing, or `voice_config.json`'s `asr_fallback` is `"none"`, this is a
+complete no-op: `BailianSpeech.transcribe()` behaves exactly as it did before this
+feature existed, including its original two-attempt retry timing with no added deadline.
+
+When enabled (default `"sensevoice"`), a cloud ASR call gets a bounded deadline
+(`asr_fallback_timeout_seconds`, default 8 s, 1–60 configurable) before the same PCM is
+recognized locally instead; `gateway-status.json` exposes `asr_active` (`"cloud"`/`"local"`,
+whichever served most recently), `asr_fallbacks` (cumulative count), plus the new detailed
+counters `asr_fallback_attempts`, `asr_fallback_success`, `asr_fallback_failures`,
+`asr_affect_timeouts`, and `asr_affect_dropped`. Separately,
+`asr_affect: "sensevoice"` (default `"off"`) runs local recognition *concurrently* with a
+successful cloud call purely to borrow its emotion/event labels -- never its text. The
+affect supplement has its own short deadline (`asr_affect_timeout_seconds`, default 1.5 s,
+0.5–10 configurable); a slow/failed local decode is dropped silently
+(`asr_affect_timeout`/`asr_affect_unavailable`, info-level) and **does not block or delay
+the cloud result**. SenseVoice's own tag vocabulary (language, emotion
+e.g. `<|HAPPY|>`, acoustic event e.g. `<|Laughter|>`, ITN marker) is parsed out of the raw
+decode by `voice_sensevoice.parse_sensevoice_output`; tags never reach the transcript text,
+and unrecognized bracket content is dropped rather than guessed into a label. The
+`emotion`/`events` fields land in the same transcribe() result dict the cloud path already
+returns (`metadata.get("emotion")`/`metadata.get("events")` in `ClientSession.work()`),
+so they flow into the `voice_user` ledger entry exactly like the existing cloud `emotion`
+field, and the worker subprocess restarts on crash/timeout with the same exponential
+backoff pattern as `voice_piper.PiperWorkerClient`.
 
 ## Client wire protocol
 
@@ -101,8 +243,10 @@ tts_failed. Provider rejection is not retried or spoken as an answer.
 ## Ledger and status
 
 Every admitted final transcript is appended to the existing `voice_user` timeline,
-including ASR `emotion` (null if unknown), confidence, device and audio duration.
-Answers, generation time and TTS outcomes append through VoiceLedger's same MindStore.
+including ASR `emotion` (null if unknown), `events` (acoustic event labels, null unless
+the local SenseVoice fallback/affect supplement ran), confidence, device and audio
+duration. Answers, generation time and TTS outcomes append through VoiceLedger's same
+MindStore.
 Unknown synthesized MP3 duration stays null, never synthesis elapsed time.
 Interruption is a separate linked observation, never an invented playback end.
 `playback_done` alone appends a **reported_end** observation: it proves only the
@@ -117,6 +261,20 @@ and a live PID. Bailian validity starts null and becomes true only on an actual
 successful vendor operation, false on invalid_key. Missing snapshot remains
 not_connected/unknown; insecure/malformed snapshots fail visibly. Logs omit PCM,
 transcripts, tokens and model keys.
+
+The snapshot also carries three TTS fields: `tts_active` (short name of the vendor
+currently serving TTS, e.g. `volcengine`/`bailian`), `tts_failovers` (switches away
+from a vendor since start; switching back to the primary is not counted; 0 without
+`--tts-fallback`) and `timbre_applied` (whether the latest Volcengine segment really
+went through the Jarvis timbre pass: `true`, `false` when off/FFmpeg missing/failed or
+the active vendor has no timbre pass, `null` before the first synthesis), plus seven ASR
+fields: `asr_active` (`"cloud"`/`"local"`, whichever engine served the most recent
+transcript), `asr_fallbacks` (cumulative count of utterances served by local
+SenseVoice after a cloud ASR failure/timeout), `asr_fallback_attempts` (total fallback
+attempts), `asr_fallback_success` (successful local fallbacks), `asr_fallback_failures`
+(local fallback failures), `asr_affect_timeouts` (affect supplement timeouts), and
+`asr_affect_dropped` (affect supplement errors; all default to `"cloud"`/`0` when the
+local fallback is disabled or unavailable).
 
 ## Verification
 

@@ -12,7 +12,7 @@ import math
 from abc import ABC, abstractmethod
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
-from enum import StrEnum
+from enum import Enum
 from typing import Any, cast
 from uuid import uuid4
 
@@ -162,7 +162,7 @@ class TaskResult:
                 _json_value(value)
 
 
-class ExecutorType(StrEnum):
+class ExecutorType(str, Enum):  # noqa: UP042 - keep str+Enum: str(member) stays 'Class.MEMBER', StrEnum would alter it
     CODEX_CLI = "codex_cli"
     MODEL_API = "model_api"
     LOCAL_SCRIPT = "local_script"

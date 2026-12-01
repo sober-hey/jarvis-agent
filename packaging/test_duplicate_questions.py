@@ -11,6 +11,7 @@ from pathlib import Path
 
 from chat_launcher import prepare_root
 from daemon_wiring import CONTEXT_BYTE_LIMIT, ContextMind, FixtureModel, Wiring, bounded_context
+from evidence_support import private_scratch_base
 from inner_loop import MindStore, Record
 from inner_runtime import InnerLoop
 from outreach import Outreach
@@ -19,8 +20,7 @@ from sir_profile import SirProfile
 
 class DuplicateQuestionTests(unittest.TestCase):
     def setUp(self) -> None:
-        parent = Path.home() / ".jarvis" / "tmp-test"
-        parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        parent = private_scratch_base()
         self.temp = tempfile.TemporaryDirectory(dir=parent)
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name).resolve()

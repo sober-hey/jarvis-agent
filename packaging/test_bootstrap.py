@@ -1,8 +1,9 @@
 """Bootstrap hook must inspect its real fixed forwarding target without executing it."""
 
-from pathlib import Path
 import unittest
+from pathlib import Path
 from unittest.mock import patch
+
 from test_ops_self_evaluation import evaluate
 
 

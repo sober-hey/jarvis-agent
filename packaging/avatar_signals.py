@@ -12,6 +12,7 @@ import math
 import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import UTC
 from pathlib import Path
 from types import MappingProxyType
 from typing import Literal, NotRequired, Protocol, TypedDict, cast
@@ -492,7 +493,7 @@ def signals_from_fixture(payload: object) -> list[Signal]:
 
 def self_evaluate() -> dict[str, object]:
     """Probe pure cue generation in memory; no engine, voice or renderer IO."""
-    from datetime import datetime, timezone
+    from datetime import datetime
 
     stream = build_signals(AffectSnapshot(), TurnSignal(), [], idle_seconds=0)
     ranges: dict[str, Mapping[str, tuple[float, float]]] = {
@@ -528,7 +529,7 @@ def self_evaluate() -> dict[str, object]:
         "improvement_directions": [
             "Validate rig adapters and actual playback synchronization separately."
         ],
-        "last_evaluated_at": datetime.now(timezone.utc).isoformat(),
+        "last_evaluated_at": datetime.now(UTC).isoformat(),
         "runtime_verified": False,
         "scope": "in-memory cue generation and validation only",
         "limits": {

@@ -1,0 +1,45 @@
+[Unit]
+# GLiNER 去留判定（一次性）：跑金标评测 + 线上影子汇总，产出
+# /var/lib/jarvis/reports/gliner-verdict-<日期>.md
+#
+# 只写报告文件：不改配置、不装/卸软件、不写 learning_ledger。
+# 由 jarvis-gliner-verdict.timer 在 2026-11-03 09:00 触发一次。
+# 安装前需 Hermes 复审；本文件不自动安装。
+Description=JARVIS GLiNER 去留判定报告（金标评测 + 线上影子汇总）
+Documentation=file:///opt/jarvis/docs/reports/SELFDEV_gliner_eval.md
+After=jarvis-daemon.service
+Wants=jarvis-daemon.service
+
+[Service]
+Type=oneshot
+# 以 root 运行：需要只读打开 jarvis 属主的 learning.db 并写入 /var/lib/jarvis/reports。
+User=root
+Group=root
+# 代码树：已部署代码树（与 jarvis-daemon 同一棵）；工作区实跑时把这两个路径
+# 换成 /opt/jarvis-dev 即可，脚本本身不依赖具体根目录。
+WorkingDirectory=/opt/jarvis
+Environment=PYTHONPATH=/opt/jarvis/packaging
+# GLiNER 只读本地缓存，禁止联网下载（与生产 drop-in 的 local-only 语义一致）。
+Environment=HF_HOME=/var/lib/jarvis/.cache/huggingface
+Environment=HF_HUB_OFFLINE=1
+Environment=TRANSFORMERS_OFFLINE=1
+Environment=JARVIS_GLINER_LOCAL_ONLY=1
+# 评测要加载 GLiNER 两次（英文标签、中文标签各一路），冷加载约 1 分钟/次；
+# 单句 ~0.2-0.3s × 95 句 × 2 路，加上 ds-flash 调用，留足 30 分钟。
+ExecStart=/opt/jarvis/packaging/runtime/engine-venv/bin/python3 /opt/jarvis/scripts/gliner_verdict.py --data-root /var/lib/jarvis --report-dir /var/lib/jarvis/reports
+TimeoutStartSec=1800
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+# 报告目录可写；其余路径只读。
+ReadWritePaths=/var/lib/jarvis/reports
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectHome=read-only
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=jarvis-gliner-verdict
+
+[Install]
+WantedBy=multi-user.target

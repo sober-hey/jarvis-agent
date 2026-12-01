@@ -63,10 +63,28 @@ def invocations(
     ]
 
 
+def _temporary_directory(project: Path) -> tempfile.TemporaryDirectory[str]:
+    """Create a private temp root outside both source and protected Hermes.
+
+    A sibling of the project is preferred, but an install beneath a root-owned
+    prefix (for example /opt) leaves that parent unwritable for a normal user.
+    In that case fall back to the resolved process temp root, which is already
+    user-owned and 0700 once ``TemporaryDirectory`` creates the run root.
+    """
+    for candidate in (project.parent, Path(tempfile.gettempdir()).resolve()):
+        if candidate == project or project in candidate.parents:
+            continue
+        try:
+            return tempfile.TemporaryDirectory(prefix="jarvis-regression-", dir=candidate)
+        except OSError:
+            continue
+    raise SystemExit("no writable temporary root for regression evidence")
+
+
 def main(options: tuple[str, ...] | None = None) -> int:
     project = Path(__file__).resolve().parents[1]
     # Dedicated sibling roots are outside both source and protected Hermes.
-    with tempfile.TemporaryDirectory(prefix="jarvis-regression-", dir=project.parent) as folder:
+    with _temporary_directory(project) as folder:
         runs = invocations(
             project,
             Path(folder),

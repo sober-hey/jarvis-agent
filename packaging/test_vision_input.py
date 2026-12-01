@@ -5,10 +5,10 @@ from __future__ import annotations
 import base64
 import json
 import os
-from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 from test_vision import assert_evaluation
@@ -106,7 +106,7 @@ class VisionInputTests(unittest.TestCase):
                 db.execute(
                     "CREATE TRIGGER reject_event BEFORE INSERT ON entries WHEN NEW.category='event' BEGIN SELECT RAISE(ABORT,'synthetic failure'); END"
                 )
-            with self.assertRaises(Exception):
+            with self.assertRaises(Exception):  # noqa: B017 - synthetic SQLite trigger; exact DB error type is an implementation detail
                 self.obj.add_to_think_context(str(self.image), "合成图")
             self.assertEqual(store.entries(category="vision_input", limit=10), [])
             self.assertEqual(store.entries(category="event", limit=10), [])

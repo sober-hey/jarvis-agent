@@ -159,6 +159,39 @@ class ClientTests(_IsolatedAmapKeyTests):
         self.assertNotIn(KEY, str(caught.exception))
         self.assertNotIn("INVALID_USER_KEY", str(caught.exception))
 
+    def test_infocode_cannot_echo_the_key_back_into_the_reason(self) -> None:
+        # A hostile/broken upstream can set infocode to the request key. A key
+        # without separators would otherwise satisfy the code alphabet, so the
+        # desensitization boundary must drop it rather than echo it.
+        bare_key = "abcabcabcabc1234"
+        client = amap.AmapClient(
+            bare_key,
+            transport=lambda request, timeout: response(
+                {"status": "0", "info": "DENIED", "infocode": bare_key}
+            ),
+        )
+        with self.assertRaises(amap.AmapError) as caught:
+            client.reverse_geocode(39.9, 116.4)
+        self.assertEqual(caught.exception.code, "amap_error")
+        self.assertNotIn(bare_key, str(caught.exception))
+
+    def test_transport_exception_is_collapsed_to_a_key_free_code(self) -> None:
+        # An injected transport may raise anything, and its message can carry
+        # the request URL (which embeds the key). The boundary must reduce it to
+        # a bounded code and drop the original exception text.
+        def transport(request: urllib.request.Request, timeout: float) -> bytes:
+            raise RuntimeError(f"boom while fetching {request.full_url}")
+
+        client = amap.AmapClient(KEY, transport=transport)
+        with self.assertRaises(amap.AmapError) as caught:
+            client.reverse_geocode(39.9, 116.4)
+        self.assertEqual(caught.exception.code, "transport_error")
+        self.assertNotIn(KEY, str(caught.exception))
+        self.assertNotIn("restapi.amap.com", str(caught.exception))
+        self.assertNotIn("boom", str(caught.exception))
+        self.assertIsNone(caught.exception.__cause__)
+        self.assertTrue(caught.exception.__suppress_context__)
+
     def test_invalid_inputs_fail_before_transport(self) -> None:
         calls = 0
 
@@ -245,6 +278,20 @@ class ClientTests(_IsolatedAmapKeyTests):
         with patch.dict(os.environ, {"AMAP_API_KEY": "bad key"}, clear=True):
             self.assertFalse(amap.configured())
 
+    def test_key_file_fallback_registers_the_key_for_output_redaction(self) -> None:
+        # MINOR: subprocess_env's redaction set only scans os.environ, so a
+        # key loaded from ~/.jarvis/amap.key would never be scrubbed from
+        # tool output unless this read site explicitly registers it.
+        import subprocess_env
+
+        self.key_path.write_text(KEY, encoding="utf-8")
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(subprocess_env, "_registered_secrets", set()),
+        ):
+            self.assertTrue(amap.configured())
+            self.assertIn(KEY, subprocess_env.known_credential_values({}))
+
 
 class CapabilityTests(_IsolatedAmapKeyTests):
     def test_catalog_registration_is_exact_and_gated_by_key(self) -> None:
@@ -307,7 +354,9 @@ class CapabilityTests(_IsolatedAmapKeyTests):
                 e for e in capabilities.amap_catalog() if e["id"] == "amap_reverse_geocode"
             )
             client = FakeClient()
-            result = capabilities.execute(entry, adapters=[adapter], amap_client=client)
+            result = capabilities.execute(
+                entry, adapters=[adapter], amap_client=client, amap_approved=True
+            )
         self.assertEqual(result["status"], "available")
         self.assertEqual(result["source"], "amap")
         self.assertEqual(result["sampled_at"], "2026-10-18T10:00:00+00:00")
@@ -340,6 +389,7 @@ class CapabilityTests(_IsolatedAmapKeyTests):
                 adapters=[adapter],
                 amap_client=client,
                 amap_arguments={"keywords": "咖啡", "limit": 3},
+                amap_approved=True,
             )
         self.assertEqual(result["status"], "available")
         self.assertEqual(result["keywords"], "咖啡")
@@ -349,20 +399,26 @@ class CapabilityTests(_IsolatedAmapKeyTests):
         self.assertEqual(client.calls[0][1]["limit"], 3)
         with self.assertRaises(ValueError):
             capabilities.execute(
-                entry, adapters=[adapter], amap_client=client, amap_arguments={"secret": 1}
+                entry,
+                adapters=[adapter],
+                amap_client=client,
+                amap_arguments={"secret": 1},
+                amap_approved=True,
             )
 
     def test_unconfigured_or_failed_lookup_is_unavailable(self) -> None:
         entry = capabilities.amap_catalog()[0]
         with patch.dict(os.environ, {}, clear=True):
-            result = capabilities.execute(entry, adapters=[])
+            result = capabilities.execute(entry, adapters=[], amap_approved=True)
         self.assertEqual(result["status"], "unavailable")
         self.assertEqual(result["error"], "not_configured")
 
         with tempfile.TemporaryDirectory() as directory:
             adapter = LocationAdapter(Path(directory))
             (Path(directory) / "day.jsonl").write_text(LOCATION_BATCH)
-            failed = capabilities.execute(entry, adapters=[adapter], amap_client=FailingClient())
+            failed = capabilities.execute(
+                entry, adapters=[adapter], amap_client=FailingClient(), amap_approved=True
+            )
         self.assertEqual(failed["status"], "unavailable")
         self.assertEqual(failed["error"], "amap_10003")
 
@@ -371,10 +427,32 @@ class CapabilityTests(_IsolatedAmapKeyTests):
         client = FakeClient()
         with tempfile.TemporaryDirectory() as directory:
             adapter = LocationAdapter(Path(directory))
-            result = capabilities.execute(entry, adapters=[adapter], amap_client=client)
+            result = capabilities.execute(
+                entry, adapters=[adapter], amap_client=client, amap_approved=True
+            )
         self.assertEqual(result["status"], "unavailable")
         self.assertEqual(result["error"], "location_unavailable")
         self.assertEqual(client.calls, [])
+
+    def test_security_sensitive_capability_requires_explicit_approval(self) -> None:
+        # The live Amap descriptors are security_sensitive and cost money; the
+        # capability must refuse to read a key, read location or touch the
+        # network until a caller passes a literal True. A truthy non-boolean is
+        # NOT approval.
+        for entry in capabilities.amap_catalog():
+            client = FakeClient()
+            with patch.dict(os.environ, {"AMAP_API_KEY": KEY}, clear=True):
+                for bad in (None, False, "yes", 1, "True"):
+                    denied = capabilities.execute(
+                        entry,
+                        adapters=[],
+                        amap_client=client,
+                        amap_approved=bad,
+                    )
+                    self.assertEqual(denied["status"], "approval_required")
+                    self.assertEqual(denied["error"], "approval_required")
+                    self.assertIsNone(denied["sampled_at"])
+            self.assertEqual(client.calls, [])
 
 
 class FakeClient:
@@ -425,13 +503,13 @@ class SelfEvaluationTests(unittest.TestCase):
     def test_owned_hook_returns_honest_schema_without_private_io(self):
         import importlib
         import json
-        from datetime import datetime, timezone
+        from datetime import datetime
         from unittest.mock import patch
 
         module = importlib.import_module("amap")
         hook = getattr(module, "self_evaluate", None)
         self.assertTrue(callable(hook), "module-owned self_evaluate is missing")
-        before = datetime.now(timezone.utc)
+        before = datetime.now(UTC)
         with (
             patch("builtins.open", side_effect=AssertionError("private read")),
             patch("pathlib.Path.open", side_effect=AssertionError("private read")),
@@ -461,7 +539,7 @@ class SelfEvaluationTests(unittest.TestCase):
         evaluated = datetime.fromisoformat(report["last_evaluated_at"])
         self.assertIsNotNone(evaluated.utcoffset())
         self.assertGreaterEqual(evaluated, before)
-        self.assertLessEqual(evaluated, datetime.now(timezone.utc))
+        self.assertLessEqual(evaluated, datetime.now(UTC))
         json.dumps(report)
 
     def test_reports_own_mutable_lists(self):

@@ -18,7 +18,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import patch
 
-SCRATCH = Path("/Users/sober/.hermes/cache/scratch/evolution-scheduler").resolve()
+from evidence_support import private_scratch_base
 
 
 class FakeClock:
@@ -100,8 +100,10 @@ class FakeEvolution:
 
 class EvolutionSchedulerTests(unittest.TestCase):
     def setUp(self) -> None:
-        SCRATCH.mkdir(parents=True, exist_ok=True, mode=0o700)
-        self.temp = tempfile.TemporaryDirectory(prefix="root-", dir=SCRATCH)
+        # Fresh 0700 directory under TMPDIR owned by the current user; the old
+        # hardcoded /Users/sober scratch path does not exist outside macOS.
+        scratch = private_scratch_base()
+        self.temp = tempfile.TemporaryDirectory(prefix="root-", dir=scratch)
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.clock = FakeClock(datetime(2026, 10, 18, 15, 59, 59, tzinfo=UTC))
@@ -260,15 +262,13 @@ class EvolutionSchedulerTests(unittest.TestCase):
         scheduler = self.make_scheduler()
         self.assertTrue(scheduler.tick())
         self.assertTrue(scheduler.wait(3))
-        self.assertEqual(len(self.outreach.messages), 1)
-        message = self.outreach.messages[0]
-        self.assertTrue(message["text"].startswith("Sir：\n\n"))
-        self.assertTrue(message["text"].endswith("\n\nJARVIS"))
-        self.assertIn("Hermes", message["text"])
-        self.assertIn("授权", message["text"])
-        self.assertEqual(message["urgency"], "normal")
-        self.assertEqual(message["channel"], "imessage")
-        self.assertNotIn("recipient", message)
+        # 已申报的语义变化：旧=自进化提案即时推给 Sir（outreach.enqueue 1 条、imessage）；
+        # 新=走 escalation_gate source=evolution → internal，只写内部账、进日报，不推送、不进时间线。
+        self.assertEqual(self.outreach.messages, [])
+        import escalation_gate
+        recs = escalation_gate.read_today(self.root, "internal")
+        self.assertTrue(any(r.get("verdict") == "internal" and r.get("source") == "evolution"
+                            and "提案" in r.get("text", "") for r in recs), recs)
         evaluation = self.evolution.mind_store.recent("self_evaluation", 2)
         self.assertTrue(any(r["payload"].get("module") == "health" for r in evaluation))
         cycle = self.evolution.mind_store.recent("evolution_cycle", 1)[0]["payload"]
@@ -347,7 +347,13 @@ class EvolutionSchedulerTests(unittest.TestCase):
 
         self.evolution.run_weekly_if_due = research
         scheduler = self.make_scheduler()
-        with patch.object(self.outreach, "enqueue", side_effect=RuntimeError("unavailable")):
+        # 已申报的语义变化：旧=测 outreach.enqueue 抛错→重试与 last_error_type；
+        # 新=提案改走闸门，投递已不走 outreach。改为测「闸门/记账失败」的重试与错误记录：
+        # 让 escalation_gate 写 internal 账失败 → 本轮记 last_error_type、状态保留可重试；
+        # 恢复后重跑不再重复研究、记账成功、仍不推送。
+        # P3 起提案改走呈现层：这里让呈现层不可用 → 本轮记 last_error_type、状态保留可重试。
+        import presenter
+        with patch.object(presenter, "notify_sir", side_effect=RuntimeError("unavailable")):
             self.assertTrue(scheduler.tick())
             self.assertTrue(scheduler.wait(3))
         self.assertEqual(scheduler.last_error_type, "RuntimeError")
@@ -355,9 +361,12 @@ class EvolutionSchedulerTests(unittest.TestCase):
         self.clock.advance(timedelta(hours=6).total_seconds())
         self.assertTrue(restarted.tick())
         self.assertTrue(restarted.wait(3))
-        self.assertEqual(len(self.evolution.calls), 1)
-        self.assertEqual(len(self.outreach.messages), 1)
-        self.assertEqual(restarted.last_error_type, None)
+        self.assertEqual(len(self.evolution.calls), 1)          # 不重复研究
+        self.assertEqual(restarted.last_error_type, None)        # 恢复后成功
+        self.assertEqual(self.outreach.messages, [])             # 仍然不推送 Sir
+        import escalation_gate
+        recs = escalation_gate.read_today(self.root, "internal")
+        self.assertTrue(any("提案" in r.get("text", "") for r in recs), recs)  # 记账成功
 
     def test_evaluation_failure_is_isolated(self):
         self.clock.advance(1)
@@ -496,23 +505,23 @@ class EvolutionSchedulerTests(unittest.TestCase):
         with closing(sqlite3.connect(queue.db_path)) as db:
             messages = db.execute("SELECT text,urgency,channel FROM messages").fetchall()
             self.assertEqual(db.execute("SELECT count(*) FROM deliveries").fetchone()[0], 0)
-        self.assertEqual(len(messages), 1)
-        self.assertTrue(messages[0][0].startswith("Sir：\n\n"))
-        self.assertTrue(messages[0][0].endswith("\n\nJARVIS"))
-        self.assertEqual(messages[0][1:], ("normal", "imessage"))
+        # 已申报的语义变化：旧=自进化提案即时入 outreach 队列并发 iMessage（1 条消息 + 1 次派发
+        # + 1 个 channel-stub）；新=走闸门 source=evolution → internal，只写内部账、进日报，
+        # 不推送 Sir、不进队列、不产生 channel-stub。
+        self.assertEqual(messages, [])
         self.assertEqual(mind.count("evolution_proposal_approval"), 0)
         self.assertEqual(mind.count("evolution_proposal_processed"), 0)
         deliveries = queue.dispatch_due(
             datetime.fromtimestamp(self.clock(), UTC), imessage_available=True
         )
-        self.assertEqual(len(deliveries), 1)
-        self.assertEqual(deliveries[0].channel, "imessage")
+        self.assertEqual(deliveries, [])
         # Real queue and its offline channel stub; no personal-message side effect.
         stub_paths = list((self.root / "channel-stubs" / "imessage").glob("*.json"))
-        self.assertEqual(len(stub_paths), 1)
-        stub = json.loads(stub_paths[0].read_text())
-        self.assertTrue(stub["fake"])
-        self.assertTrue(stub["delivery"]["text"].startswith("Sir：\n\n"))
+        self.assertEqual(stub_paths, [])
+        import escalation_gate
+        recs = escalation_gate.read_today(self.root, "internal")
+        self.assertTrue(any(r.get("source") == "evolution" and "提案" in r.get("text", "")
+                            for r in recs), recs)
 
     def test_started_sunday_but_missed_monday_catches_up_on_tuesday(self):
         scheduler = self.make_scheduler()
@@ -575,10 +584,22 @@ class EvolutionSchedulerTests(unittest.TestCase):
 
         self.evolution.run_weekly_if_due = research
         scheduler = self.make_scheduler()
-        self.assertTrue(scheduler.tick())
-        self.assertTrue(scheduler.wait(3))
-        self.assertEqual(len(self.outreach.messages), 1)
-        message = self.outreach.messages[0]["text"]
+        import presenter
+        captured = []
+        real_notify = presenter.notify_sir
+
+        def notify(root, **kw):
+            captured.append(kw.get("text"))
+            return real_notify(root, **kw)
+
+        with patch.object(presenter, "notify_sir", side_effect=notify):
+            self.assertTrue(scheduler.tick())
+            self.assertTrue(scheduler.wait(3))
+        # 已申报的语义变化：旧=把有界摘要 push 到 outreach（1 条）。新=走闸门，摘要并入 internal 账；
+        # 这里直接检验「合成给闸门的有界摘要」本身：只提交一次、含 100 项/其余 92 项、且 < 16KiB。
+        self.assertEqual(self.outreach.messages, [])
+        self.assertEqual(len(captured), 1)
+        message = captured[0]
         self.assertIn("100 项新提案", message)
         self.assertIn("其余 92 项", message)
         self.assertLess(len(message.encode("utf-8")), 16384)
@@ -620,8 +641,12 @@ class EvolutionSchedulerTests(unittest.TestCase):
         self.clock.advance(timedelta(hours=6).total_seconds())
         self.assertTrue(restarted.tick())
         self.assertTrue(restarted.wait(3))
-        self.assertEqual(len(self.outreach.messages), 1)
-        self.assertIn("partial", self.outreach.messages[0]["text"])
+        # 已申报的语义变化：旧=恢复的研究提案即时 push 到 outreach（1 条）；新=走闸门 internal，
+        # 不推送，只写内部账（提案 "partial" 出现在 internal 账文本里）。
+        self.assertEqual(self.outreach.messages, [])
+        import escalation_gate
+        recs = escalation_gate.read_today(self.root, "internal")
+        self.assertTrue(any("partial" in r.get("text", "") for r in recs), recs)
 
     def test_initial_schedule_survives_restart_before_first_run(self):
         scheduler = self.make_scheduler()

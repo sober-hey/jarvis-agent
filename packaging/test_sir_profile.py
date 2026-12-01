@@ -1,10 +1,11 @@
 """Profile algorithm tests on isolated synthetic SQLite stores."""
 
-from pathlib import Path
+import json
 import os
 import sqlite3
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from sir_profile import SirProfile
@@ -190,6 +191,7 @@ class SelfEvaluationTests(unittest.TestCase):
         import json
         from datetime import UTC, datetime
 
+
         _module, hook = self.hook()
         before = datetime.now(UTC)
         report = hook()
@@ -220,11 +222,11 @@ class SelfEvaluationTests(unittest.TestCase):
         json.dumps(report, allow_nan=False)
 
     def test_metadata_is_io_free_without_initialized_store_or_credentials(self):
-        from pathlib import Path
-        import sqlite3
-        import socket
-        import subprocess
         import os
+        import socket
+        import sqlite3
+        import subprocess
+        from pathlib import Path
         from unittest.mock import patch
 
         _module, hook = self.hook()
@@ -243,3 +245,109 @@ class SelfEvaluationTests(unittest.TestCase):
         self.assertNotIn("mutation sentinel", second["known_limitations"])
         self.assertTrue(second["improvement_directions"])
         self.assertEqual(second["module"], "sir_profile")
+
+
+class ContextMemoryTests(unittest.TestCase):
+    """MEM-001: budgeted, id-cited read side (fictional data only)."""
+
+    def setUp(self):
+        from knowledge_graph import KnowledgeGraph
+
+        folder = tempfile.TemporaryDirectory(prefix="profile-context-")
+        self.addCleanup(folder.cleanup)
+        root = Path(folder.name)
+        with patch("product_home.validate_root", return_value=root):
+            self.graph = KnowledgeGraph(root)
+            self.profile = SirProfile(root, knowledge_graph=self.graph)
+
+    def test_matches_first_then_budget_fill_with_source_ids(self):
+        from sir_profile import context_memory
+
+        tea = self.profile.upsert(
+            "preference", "fictional-tea", "睡前喝一杯枸杞茶", 0.95, "self_report", ["e1"]
+        )
+        city = self.profile.upsert(
+            "location", "fictional-city", "青柠镇", 0.9, "self_report", ["e2"]
+        )
+        self.profile.upsert("habit", "fictional-low", "偶尔熬夜", 0.6, "inferred", ["e3"])
+        walk = self.graph.add_node(
+            "behavior_pattern", "habit", "fictional-walk", "晚饭后散步半小时", 0.7, "observed", ["e4"]
+        )
+        items = context_memory(
+            self.profile, self.graph, "晚饭后想散步，再喝枸杞茶", byte_budget=1200
+        )
+        traces = [item["trace"] for item in items]
+        self.assertEqual(traces[0], "sir_profile:" + tea["id"])
+        self.assertIn("kg:" + walk, traces)
+        self.assertEqual(traces[-1], "sir_profile:" + city["id"])  # unmatched fill comes last
+        self.assertNotIn("偶尔熬夜", json.dumps(items, ensure_ascii=False))  # below 0.8
+        # The profile row mirrored into the graph is not injected twice.
+        self.assertEqual(sum(item["value"] == "睡前喝一杯枸杞茶" for item in items), 1)
+        self.assertTrue(all(item["source"] and "confidence" in item for item in items))
+        # MEM-004: no field name a model might mistake for a citable evidence id.
+        self.assertTrue(all("id" not in item and "origin" not in item for item in items))
+
+    def test_backfill_is_capped_separately_from_the_overall_budget(self):
+        from sir_profile import context_memory
+
+        tea = self.profile.upsert(
+            "preference", "fictional-tea", "睡前喝一杯枸杞茶", 0.95, "self_report", ["e1"]
+        )
+        for index in range(10):
+            self.profile.upsert(
+                "location", f"fictional-city-{index}", "青柠镇", 0.9, "self_report", [f"c{index}"]
+            )
+        # The single matched item plus a full-budget backfill would otherwise
+        # fill the whole 1200-byte budget with unrelated profile dump.
+        items = context_memory(self.profile, self.graph, "枸杞茶", byte_budget=1200)
+        traces = [item["trace"] for item in items]
+        self.assertEqual(traces[0], "sir_profile:" + tea["id"])
+        backfill = items[1:]
+        self.assertTrue(backfill)  # some backfill still happens
+        self.assertLessEqual(
+            len(json.dumps(backfill, ensure_ascii=False).encode("utf-8")), 300 + 64
+        )
+        # Disabling the cap lets backfill use the rest of the overall budget.
+        uncapped = context_memory(
+            self.profile, self.graph, "枸杞茶", byte_budget=1200, backfill_byte_cap=None
+        )
+        self.assertGreater(
+            len(json.dumps(uncapped, ensure_ascii=False).encode("utf-8")),
+            len(json.dumps(items, ensure_ascii=False).encode("utf-8")),
+        )
+
+    def test_budget_is_never_exceeded(self):
+        from sir_profile import context_memory
+
+        for index in range(30):
+            self.profile.upsert(
+                "event", f"fictional-{index}", "虚构事件" * 20, 0.9, "observed", [f"e{index}"]
+            )
+        for budget in (0, 2, 150, 400, 1200):
+            with self.subTest(budget=budget):
+                items = context_memory(self.profile, self.graph, "虚构事件", byte_budget=budget)
+                size = len(json.dumps(items, ensure_ascii=False).encode("utf-8"))
+                self.assertLessEqual(size, max(budget, 2))
+        self.assertEqual(len(self.profile.get_high_confidence(0.8, limit=5)), 5)
+
+    def test_corrupt_graph_degrades_to_profile_only_with_warning(self):
+        from sir_profile import context_memory
+
+        fact = self.profile.upsert("preference", "fictional-tea", "枸杞茶", 0.9, "self_report", [])
+        self.graph.path.write_bytes(b"not a sqlite database" * 64)
+        with self.assertLogs("sir_profile", "WARNING"):
+            items = context_memory(self.profile, self.graph, "枸杞茶", byte_budget=1200)
+        self.assertEqual([item["trace"] for item in items], ["sir_profile:" + fact["id"]])
+
+    def test_memory_query_uses_recent_payload_values_not_keys(self):
+        from sir_profile import memory_query
+
+        query = memory_query(
+            {
+                "thoughts": [{"payload": {"text": "旧念头"}}, {"payload": {"text": "新念头"}}],
+                "events": [{"payload": {"kind": "conversation", "data": {"text": "想去散步"}}}],
+            }
+        )
+        self.assertLess(query.index("新念头"), query.index("旧念头"))
+        self.assertIn("想去散步", query)
+        self.assertNotIn("data", query)

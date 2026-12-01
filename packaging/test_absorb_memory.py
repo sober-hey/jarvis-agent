@@ -369,9 +369,25 @@ class AbsorbMemoryTests(unittest.TestCase):
         }
         fact = KnownFact("fixture-id", "Sir 喜好：茶", json.dumps(source))
         line = dialogue_affect.prepare_turn(self.root, "喜好？", facts=(fact,)).system_prompt
-        self.assertLess(len(line.encode("utf-8")), 2500)
-        self.assertIn("synthetic.md", line)
-        self.assertIn("secondhand", line)
+        # e72ea3c2 excludes the separately bounded hosted inventory from this budget.
+        from hosted_systems import MAX_PROMPT_BYTES
+
+        hosted = dialogue_affect._hosted_block("喜好？", root=self.root)
+        self.assertTrue(hosted)
+        hosted_bytes = len(hosted.encode("utf-8"))
+        self.assertLessEqual(hosted_bytes, MAX_PROMPT_BYTES)
+        self.assertIn(hosted, line)
+        self.assertLess(len(line.encode("utf-8")) - hosted_bytes, 2500)
+        self.assertLessEqual(
+            len(line.encode("utf-8")),
+            dialogue_affect.SYSTEM_PROMPT_BYTE_BUDGET + MAX_PROMPT_BYTES,
+        )
+        archive_lines = [part for part in line.splitlines() if part.startswith("档案事实资料：")]
+        self.assertTrue(archive_lines)
+        self.assertTrue(all("synthetic.md" in part for part in archive_lines))
+        self.assertTrue(all("secondhand" in part for part in archive_lines))
+        self.assertTrue(all(json.loads(part.split("：", 1)[1])["出处"]["citation_count"] == 100
+                            for part in archive_lines))
 
     def test_explicit_publication_persists_current_fact_and_original_provenance(self) -> None:
         self.source.write_text(fixture_record("霁海市"), encoding="utf-8")
@@ -433,11 +449,11 @@ class SelfEvaluationTests(unittest.TestCase):
         json.dumps(report, allow_nan=False)
 
     def test_metadata_is_io_free_without_initialized_store_or_credentials(self):
-        from pathlib import Path
-        import sqlite3
-        import socket
-        import subprocess
         import os
+        import socket
+        import sqlite3
+        import subprocess
+        from pathlib import Path
         from unittest.mock import patch
 
         _module, hook = self.hook()

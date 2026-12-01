@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import json
 import os
-from pathlib import Path
 import tempfile
 import unittest
+from pathlib import Path
 
 from health_rules import HealthRules
 from test_vision import assert_evaluation
@@ -42,8 +42,10 @@ class HealthRulesTests(unittest.TestCase):
                 alerts = self.rules.evaluate(dict(metric=metric, **{field: value}))
                 self.assertEqual([a.severity for a in alerts], expected)
                 for alert in alerts:
-                    self.assertIn("非诊断", alert.message)
-                    self.assertEqual(json.loads(alert.context)["rules_version"], 1)
+                    context = json.loads(alert.context)
+                    self.assertTrue(context["non_diagnostic"])
+                    self.assertEqual(context["rules_version"], 1)
+                    self.assertNotIn("Sir", alert.message)
 
     def test_invalid_readings_are_missing_not_zero(self):
         for metric, field in (
@@ -84,7 +86,8 @@ class HealthRulesTests(unittest.TestCase):
             alerts = self.rules.evaluate(dict(metric="temperature", **analysis))
             self.assertEqual(len(alerts), expected)
             if alerts:
-                self.assertIn("不使用绝对体温判断", alerts[0].message)
+                guidance = json.loads(alerts[0].context)["guidance"]
+                self.assertIn("relative_to_personal_baseline_not_absolute_temperature", guidance)
 
     def test_valid_override_is_used_and_other_instances_keep_defaults(self):
         (self.root / "health_rules.json").write_text(
@@ -117,6 +120,94 @@ class HealthRulesTests(unittest.TestCase):
             }
         )
         self.assertEqual({a.metric for a in result}, {"heart_rate", "sleep"})
+
+
+class HealthRuleLearningCollectionTests(unittest.TestCase):
+    """The rule verdict is the baseline sample; collection never changes it."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(dir=os.environ["TMPDIR"], prefix="health-learn-")
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        import learning_ledger
+
+        self.ledger = learning_ledger
+        learning_ledger.reset_warnings()
+        self.addCleanup(learning_ledger.reset_warnings)
+
+    def mode(self, value: str):
+        from unittest.mock import patch
+
+        return patch.dict(os.environ, {self.ledger.ENV_MODE: value})
+
+    def test_off_mode_creates_no_ledger_and_same_alerts(self):
+        with self.mode("off"):
+            alerts = HealthRules(self.root).evaluate({"metric": "sleep", "avg_sleep_hours": 4})
+        self.assertEqual([a.message for a in alerts], ["sleep_low"])
+        self.assertFalse((self.root / self.ledger.DB_NAME).exists())
+
+    def test_shadow_records_rule_verdict_without_readings(self):
+        with self.mode("shadow"):
+            alerts = HealthRules(self.root).evaluate(
+                {
+                    "metric": "heart_rate",
+                    "avg_resting_heart_rate": 101,
+                    "min_resting_heart_rate": 44,
+                }
+            )
+        self.assertEqual(
+            sorted(a.message for a in alerts),
+            ["resting_heart_rate_high", "resting_heart_rate_low"],
+        )
+        [sample] = self.ledger.export_task(self.root, "health_rule")
+        self.assertEqual(sample["source"], "rule")
+        self.assertEqual(
+            sample["label"], "resting_heart_rate_high|resting_heart_rate_low"
+        )
+        body = json.dumps(sample["features"], ensure_ascii=False)
+        # Structure only: no raw readings (101/44) in the stored features.
+        self.assertNotIn("101", body)
+        self.assertNotIn("44", body)
+        self.assertEqual(sample["features"]["metric"], "heart_rate")
+        self.assertEqual(sample["features"]["alert_count"], 2)
+
+    def test_no_alert_is_recorded_as_its_own_label(self):
+        with self.mode("shadow"):
+            alerts = HealthRules(self.root).evaluate(
+                {"metric": "sleep", "avg_sleep_hours": 8}
+            )
+        self.assertEqual(alerts, [])
+        [sample] = self.ledger.export_task(self.root, "health_rule")
+        self.assertEqual(sample["label"], "no_alert")
+
+    def test_one_sample_per_call_not_per_subsection(self):
+        with self.mode("shadow"):
+            HealthRules(self.root).evaluate(
+                {
+                    "date": "2026-10-01",
+                    "heart_rate": {"avg_resting_heart_rate": 110},
+                    "sleep": {"avg_sleep_hours": 4},
+                }
+            )
+        self.assertEqual(len(self.ledger.export_task(self.root, "health_rule")), 1)
+
+    def test_collection_failure_never_blocks_or_alters_alerts(self):
+        from unittest.mock import patch
+
+        with (
+            self.mode("shadow"),
+            patch.object(self.ledger, "record_judgment", side_effect=RuntimeError("boom")),
+        ):
+            alerts = HealthRules(self.root).evaluate({"metric": "spo2", "min_spo2": 90})
+        self.assertEqual([a.message for a in alerts], ["spo2_low"])
+
+    def test_ledger_import_failure_leaves_rules_working(self):
+        from unittest.mock import patch
+
+        with patch("health_rules.learning_ledger", None):
+            alerts = HealthRules(self.root).evaluate({"metric": "spo2", "min_spo2": 90})
+        self.assertEqual([a.message for a in alerts], ["spo2_low"])
+        self.assertFalse((self.root / self.ledger.DB_NAME).exists())
 
 
 if __name__ == "__main__":

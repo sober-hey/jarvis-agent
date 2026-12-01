@@ -1,0 +1,157 @@
+# JARVIS engine-home config template (NO CREDENTIALS IN THIS FILE)
+#
+# Rendered by scripts/render_engine_config.py into <engine-home>/config.yaml (mode 0600).
+# Secret VALUES are never stored here: every provider references an environment variable
+# name (key_env), and those variables are populated at runtime from the key files under
+# /etc/jarvis (see packaging/subprocess_env.py). Rendering only checks that the key files
+# exist / are readable / are non-empty; it never reads their contents.
+#
+# The template is merged OVER an existing base config when --base is given, so keys not
+# mentioned here (the chat model, max_iterations=1 for the single-turn chat path, and
+# compression.enabled=false) keep their current values.
+
+providers:
+  # DeepSeek official API — primary for delegation children.
+  jarvis-deepseek:
+    api: https://api.deepseek.com
+    key_env: JARVIS_DEEPSEEK_KEY
+    default_model: deepseek-flash
+    api_mode: chat_completions
+
+  # 2026-11-26 Sir 令：deepseek-v4.1-flash 三档（1017/稳定/官渠高缓）统一走 aicoming。
+  # 同一 endpoint、同一把 key，靠 model id 区分档位：1017=主力，稳定/官渠高缓=兜底。
+  jarvis-gptcoming:
+    api: https://api.gptcoming.cn/v1
+    key_env: JARVIS_GPTCOMING_KEY
+    default_model: deepseek-v4.1-flash-1017
+    api_mode: chat_completions
+
+  # 77api (OpenAI-compatible gateway) — stands in for the codebuddy-acp hop on Sir's Mac.
+  jarvis-77api:
+    api: https://77api.top/v1
+    key_env: JARVIS_77API_KEY
+    default_model: deepseek-v4.1-flash
+    api_mode: chat_completions
+
+  # 77api GPT 分组：红队评审通道的候选线（redteam_pin 的 provider=77api-gpt 映射到这里）。
+  # 与 jarvis-77api 同一个网关、不同 key 与默认模型；这把 key 只放行 gpt 系列，
+  # 拿它调 deepseek 会 404，所以两条线必须分开。
+  jarvis-77api-gpt:
+    api: https://77api.top/v1
+    key_env: JARVIS_77API_GPT_KEY
+    default_model: gpt-6.1-sol
+    api_mode: chat_completions
+
+  # 77api Claude 分组：只认 Anthropic Messages；不带下面两个客户端标识头会 502。
+  # 1 倍率线优先。
+  jarvis-77api-claude:
+    api: https://77api.top
+    key_env: JARVIS_77API_CLAUDE_KEY
+    default_model: claude-opus-5-5
+    api_mode: anthropic_messages
+    extra_headers:
+      user-agent: "claude-cli/2.1.0 (external, cli)"
+      x-app: cli
+
+  # 0.95 倍率备份线：请求约注入 570 token；只在 1 倍率失败后由花名册降级使用，
+  # 红队评审不得走这条线（材料会被注入内容污染）。
+  jarvis-77api-claude-095:
+    api: https://77api.top
+    key_env: JARVIS_77API_CLAUDE_095_KEY
+    default_model: claude-opus-5-5
+    api_mode: anthropic_messages
+    extra_headers:
+      user-agent: "claude-cli/2.1.0 (external, cli)"
+      x-app: cli
+
+  # Alibaba Bailian / DashScope OpenAI-compatible mode.
+  jarvis-dashscope:
+    api: https://dashscope.aliyuncs.com/compatible-mode/v1
+    key_env: JARVIS_DASHSCOPE_KEY
+    default_model: qwen-flash
+    api_mode: chat_completions
+
+# Sub-agent (delegate_task) routing, mirroring Sir's Mac Hermes settings.
+delegation:
+  provider: jarvis-deepseek
+  model: deepseek-flash
+  reasoning_effort: max
+  max_spawn_depth: 2
+  child_timeout_seconds: 1800   # inactivity cap per child, per upstream semantics
+  max_iterations: 250
+  max_concurrent_children: 3
+  oneshot_max_children: 2
+  fallback_providers:
+    - provider: jarvis-77api        # was codebuddy-acp on Sir's Mac (no such CLI on the server)
+      model: deepseek-v4.1-flash
+    - provider: jarvis-dashscope
+      model: qwen-flash
+
+# Auxiliary-model slots, mirroring Sir's Mac Hermes settings.
+# Slots not listed here keep upstream defaults (provider: auto = inherit main model).
+auxiliary:
+  vision:
+    provider: jarvis-dashscope
+    model: qwen3.8-flash
+    fallback_chain:
+      - provider: jarvis-dashscope
+        model: qwen3-vl-plus
+
+  compression:
+    # 2026-11-14: roster 里没有 deepseek-v4-pro-0813，worker 路由校验会整条拒绝
+    # （日志 worker_model_rejected purpose=compression）。改成已登记的线路与模型名。
+    provider: jarvis-77api
+    model: deepseek-v4-pro
+    fallback_chain:
+      - provider: jarvis-deepseek
+        model: deepseek-flash
+
+  title_generation:
+    provider: jarvis-77api
+    model: deepseek-v4.1-flash
+    language: 中文
+    fallback_chain:
+      - provider: jarvis-deepseek
+        model: deepseek-flash
+
+  tts_audio_tags:
+    provider: jarvis-dashscope
+    model: qwen-flash
+    fallback_chain:
+      - provider: jarvis-deepseek
+        model: deepseek-flash
+
+  background_review:
+    provider: jarvis-deepseek
+    model: deepseek-flash
+
+# Media generation backends. Both are served by the dashscope user plug-ins that
+# render_engine_config copies into <engine-home>/plugins/{image_gen,video_gen}/dashscope.
+image_gen:
+  provider: dashscope
+  model: qwen-image-3.0
+  dashscope:
+    base_url: https://dashscope.aliyuncs.com/api/v1
+    key_env: JARVIS_DASHSCOPE_KEY
+    model: qwen-image-3.0
+
+video_gen:
+  provider: dashscope
+  model: wan2.7-t2v
+  dashscope:
+    base_url: https://dashscope.aliyuncs.com/api/v1
+    key_env: JARVIS_DASHSCOPE_KEY
+    model: wan2.7-t2v
+    poll_interval_s: 5
+    poll_timeout_s: 900
+
+# User plug-ins (packaging/engine_plugins/*), copied by render_engine_config.py into
+# <engine-home>/plugins/. User plug-ins are only loaded when their directory key
+# appears in plugins.enabled, so keep these in sync with the two media backends above.
+plugins:
+  enabled:
+    - image_gen/dashscope
+    - image_gen/token01
+    - video_gen/dashscope
+    - video_gen/token01
+
